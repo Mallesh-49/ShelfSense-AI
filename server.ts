@@ -2,7 +2,7 @@ import 'dotenv/config';
 import express, { type Response } from 'express';
 import path from 'path';
 import { fileURLToPath } from 'url';
-import { and, desc, eq } from 'drizzle-orm';
+import { and, desc, eq, inArray } from 'drizzle-orm';
 import { z } from 'zod';
 import { db } from './src/db/index.ts';
 import {
@@ -15,7 +15,7 @@ import {
   users,
 } from './src/db/schema.ts';
 import { requireAuth, type AuthRequest } from './src/middleware/auth.ts';
-import { getOrCreateUser, seedStarterHouseholdData } from './src/server/services/userService.ts';
+import { getOrCreateUser } from './src/server/services/userService.ts';
 import {
   addDaysIso,
   convertToKgEquivalent,
@@ -28,6 +28,7 @@ import {
   listUserNotifications,
   markAllNotificationsRead,
   markNotificationRead,
+  syncExpirationNotificationForItem,
   syncExpirationNotifications,
 } from './src/server/services/notificationService.ts';
 import { evaluateAndGetAchievements } from './src/server/services/gamificationService.ts';
@@ -53,20 +54,14 @@ const PORT = Number(process.env['PORT'] || 3000);
 
 app.use(express.json({ limit: '1mb' }));
 
-// Helper to hydrate authenticated user row and ensure starter household data once
+// Helper to hydrate authenticated user row
 async function resolveDbUser(req: AuthRequest) {
   const decoded = req.user!;
-  const user = await getOrCreateUser(
+  return getOrCreateUser(
     decoded.uid,
     decoded.email ?? '',
     decoded.name ?? undefined,
   );
-  if (!user.hasSeededSampleData) {
-    await seedStarterHouseholdData(user.id);
-    const [refreshed] = await db.select().from(users).where(eq(users.id, user.id)).limit(1);
-    return refreshed ?? user;
-  }
-  return user;
 }
 
 function serializePantryItem(row: typeof pantryItems.$inferSelect) {
@@ -94,17 +89,47 @@ function sendError(res: Response, status: number, message: string) {
   res.status(status).json({ error: message });
 }
 
+function mapDbWriteError(error: unknown, fallbackMessage: string): { status: number; message: string } {
+  const errObj = error as { code?: string; cause?: { code?: string } } | null;
+  const code = errObj?.code ?? errObj?.cause?.code;
+  if (code === '22P02' || code === '22003') {
+    return { status: 400, message: 'One or more numeric or date values are invalid.' };
+  }
+  if (code === '23502') {
+    return { status: 400, message: 'A required field is missing.' };
+  }
+  if (code === '23503') {
+    return { status: 400, message: 'Referenced household record does not exist.' };
+  }
+  if (code === '23505') {
+    return { status: 409, message: 'That record already exists.' };
+  }
+  return { status: 500, message: fallbackMessage };
+}
+
 // Validation schemas
 const pantryItemInputSchema = z.object({
-  name: z.string().trim().min(1).max(120),
+  name: z.string().trim().min(1, 'Item name is required.').max(120),
   category: z.enum(PANTRY_CATEGORIES),
-  quantity: z.coerce.number().positive().max(10000),
+  quantity: z.coerce.number().finite().positive('Quantity must be greater than 0.').max(10000),
   unit: z.enum(PANTRY_UNITS),
-  purchasePriceInr: z.coerce.number().min(0).max(100000).default(0),
-  purchaseDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).default(() => getTodayIso()),
-  expirationDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
-  storageLocation: z.string().trim().min(1).max(80).default('Refrigerator'),
-  notes: z.string().max(300).optional().nullable(),
+  purchasePriceInr: z.preprocess(
+    (val) => (val === '' || val === null || val === undefined ? 0 : val),
+    z.coerce.number().finite().min(0, 'Price cannot be negative.').max(100000),
+  ),
+  purchaseDate: z.preprocess(
+    (val) => (typeof val === 'string' && val.trim() === '' ? getTodayIso() : val),
+    z.string().regex(/^\d{4}-\d{2}-\d{2}$/, 'Purchase date must be YYYY-MM-DD.').default(() => getTodayIso()),
+  ),
+  expirationDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/, 'Expiration date must be YYYY-MM-DD.'),
+  storageLocation: z.preprocess(
+    (val) => (typeof val === 'string' && val.trim() === '' ? 'Refrigerator' : val),
+    z.string().trim().min(1).max(80).default('Refrigerator'),
+  ),
+  notes: z.preprocess(
+    (val) => (typeof val === 'string' && val.trim() === '' ? null : val),
+    z.string().max(300).optional().nullable(),
+  ),
 });
 
 const consumptionInputSchema = z.object({
@@ -291,6 +316,30 @@ app.get('/api/items/expired', requireAuth, async (req: AuthRequest, res) => {
   }
 });
 
+app.get('/api/items/:id', requireAuth, async (req: AuthRequest, res) => {
+  try {
+    const user = await resolveDbUser(req);
+    const id = Number(req.params['id']);
+    if (!Number.isInteger(id) || id <= 0) {
+      sendError(res, 400, 'Invalid item ID.');
+      return;
+    }
+    const [row] = await db
+      .select()
+      .from(pantryItems)
+      .where(and(eq(pantryItems.id, id), eq(pantryItems.userId, user.id)))
+      .limit(1);
+    if (!row) {
+      sendError(res, 404, 'Pantry item not found.');
+      return;
+    }
+    res.json({ item: serializePantryItem(row) });
+  } catch (error) {
+    console.error('Error loading pantry item:', error);
+    sendError(res, 500, 'Could not load pantry item.');
+  }
+});
+
 app.post('/api/items', requireAuth, async (req: AuthRequest, res) => {
   try {
     const user = await resolveDbUser(req);
@@ -317,11 +366,18 @@ app.post('/api/items', requireAuth, async (req: AuthRequest, res) => {
       })
       .returning();
 
-    await syncExpirationNotifications(user.id, user.expiryAlertDays);
+    // Non-fatal single-item alert check so notification errors never fail item creation
+    try {
+      await syncExpirationNotificationForItem(user.id, created, user.expiryAlertDays);
+    } catch (notifError) {
+      console.warn('Non-fatal notification sync failed after adding item:', notifError);
+    }
+
     res.status(201).json({ item: serializePantryItem(created) });
   } catch (error) {
     console.error('Error creating pantry item:', error);
-    sendError(res, 500, 'Could not add pantry item.');
+    const mapped = mapDbWriteError(error, 'Could not add pantry item.');
+    sendError(res, mapped.status, mapped.message);
   }
 });
 
@@ -362,11 +418,17 @@ app.put('/api/items/:id', requireAuth, async (req: AuthRequest, res) => {
       return;
     }
 
-    await syncExpirationNotifications(user.id, user.expiryAlertDays);
+    try {
+      await syncExpirationNotificationForItem(user.id, updated, user.expiryAlertDays);
+    } catch (notifError) {
+      console.warn('Non-fatal notification sync failed after updating item:', notifError);
+    }
+
     res.json({ item: serializePantryItem(updated) });
   } catch (error) {
     console.error('Error updating pantry item:', error);
-    sendError(res, 500, 'Could not update pantry item.');
+    const mapped = mapDbWriteError(error, 'Could not update pantry item.');
+    sendError(res, mapped.status, mapped.message);
   }
 });
 
@@ -475,7 +537,7 @@ app.post('/api/consumption', requireAuth, async (req: AuthRequest, res) => {
         if (d.deductFromPantry) {
           const remaining = currentQty - d.quantity;
           if (remaining <= 0.01) {
-            await db.delete(pantryItems).where(eq(pantryItems.id, item.id));
+            await db.delete(pantryItems).where(and(eq(pantryItems.id, item.id), eq(pantryItems.userId, user.id)));
           } else {
             const newPrice = currentQty > 0 ? (totalPrice * remaining) / currentQty : 0;
             await db
@@ -485,7 +547,7 @@ app.post('/api/consumption', requireAuth, async (req: AuthRequest, res) => {
                 purchasePriceInr: newPrice.toFixed(2),
                 updatedAt: new Date(),
               })
-              .where(eq(pantryItems.id, item.id));
+              .where(and(eq(pantryItems.id, item.id), eq(pantryItems.userId, user.id)));
           }
         }
       }
@@ -583,7 +645,11 @@ async function hydrateRecipes(userId: number) {
 
   if (recipeRows.length === 0) return [];
 
-  const allIngredients = await db.select().from(recipeIngredients);
+  const recipeIds = recipeRows.map((r) => r.id);
+  const allIngredients = await db
+    .select()
+    .from(recipeIngredients)
+    .where(inArray(recipeIngredients.recipeId, recipeIds));
   const ingMap = new Map<number, typeof allIngredients>();
   for (const ing of allIngredients) {
     const arr = ingMap.get(ing.recipeId) ?? [];
@@ -636,11 +702,14 @@ app.get('/api/recipes/suggest', requireAuth, async (req: AuthRequest, res) => {
       daysRemaining: getDaysRemaining(i.expirationDate),
     }));
 
-    const quickSuggestions = generateRuleBasedRecipes(
-      candidates,
-      user.preferredCuisine,
-      user.dietaryPreference,
-    );
+    const quickSuggestions =
+      candidates.length > 0
+        ? generateRuleBasedRecipes(
+            candidates,
+            user.preferredCuisine,
+            user.dietaryPreference,
+          )
+        : [];
 
     res.json({ saved, suggestions: quickSuggestions });
   } catch (error) {
@@ -803,7 +872,7 @@ app.post('/api/recipes/:id/confirm-cooked', requireAuth, async (req: AuthRequest
 
       const remaining = availQty - deductQty;
       if (remaining <= 0.05) {
-        await db.delete(pantryItems).where(eq(pantryItems.id, item.id));
+        await db.delete(pantryItems).where(and(eq(pantryItems.id, item.id), eq(pantryItems.userId, user.id)));
       } else {
         await db
           .update(pantryItems)
@@ -812,7 +881,7 @@ app.post('/api/recipes/:id/confirm-cooked', requireAuth, async (req: AuthRequest
             purchasePriceInr: Math.max(0, safeNumber(item.purchasePriceInr) - valueUsed).toFixed(2),
             updatedAt: new Date(),
           })
-          .where(eq(pantryItems.id, item.id));
+          .where(and(eq(pantryItems.id, item.id), eq(pantryItems.userId, user.id)));
       }
       loggedCount += 1;
     }
@@ -1062,9 +1131,18 @@ app.delete('/api/shopping-lists/items/:itemId', requireAuth, async (req: AuthReq
   try {
     const user = await resolveDbUser(req);
     const itemId = Number(req.params['itemId']);
-    await db
+    if (!Number.isInteger(itemId) || itemId <= 0) {
+      sendError(res, 400, 'Invalid shopping item ID.');
+      return;
+    }
+    const [deleted] = await db
       .delete(shoppingListItems)
-      .where(and(eq(shoppingListItems.id, itemId), eq(shoppingListItems.userId, user.id)));
+      .where(and(eq(shoppingListItems.id, itemId), eq(shoppingListItems.userId, user.id)))
+      .returning();
+    if (!deleted) {
+      sendError(res, 404, 'Shopping item not found.');
+      return;
+    }
     res.json({ deleted: true });
   } catch (error) {
     console.error('Error deleting shopping item:', error);
@@ -1101,6 +1179,10 @@ app.put('/api/notifications/:id/read', requireAuth, async (req: AuthRequest, res
   try {
     const user = await resolveDbUser(req);
     const id = Number(req.params['id']);
+    if (!Number.isInteger(id) || id <= 0) {
+      sendError(res, 400, 'Invalid notification ID.');
+      return;
+    }
     const updated = await markNotificationRead(user.id, id);
     if (!updated) {
       sendError(res, 404, 'Notification not found.');
@@ -1217,18 +1299,21 @@ app.get('/api/analytics/dashboard', requireAuth, async (req: AuthRequest, res) =
       expiringItems: expiringItems.slice(0, 5),
       expiredItems: expiredItems.slice(0, 5),
       insights,
-      suggestedRecipes: generateRuleBasedRecipes(
-        items.map((i) => ({
-          id: i.id,
-          name: i.name,
-          category: i.category,
-          quantity: i.quantity,
-          unit: i.unit,
-          daysRemaining: i.daysRemaining,
-        })),
-        user.preferredCuisine,
-        user.dietaryPreference,
-      ).slice(0, 2),
+      suggestedRecipes:
+        items.length > 0
+          ? generateRuleBasedRecipes(
+              items.map((i) => ({
+                id: i.id,
+                name: i.name,
+                category: i.category,
+                quantity: i.quantity,
+                unit: i.unit,
+                daysRemaining: i.daysRemaining,
+              })),
+              user.preferredCuisine,
+              user.dietaryPreference,
+            ).slice(0, 2)
+          : [],
     });
   } catch (error) {
     console.error('Error building dashboard:', error);

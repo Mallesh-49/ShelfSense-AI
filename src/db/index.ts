@@ -13,12 +13,30 @@ export const createPool = () => {
       user: process.env['SQL_USER'],
       password: process.env['SQL_PASSWORD'],
       database: process.env['SQL_DB_NAME'],
-      max: 10,
+      max: 5,
+      idleTimeoutMillis: 10000,
       connectionTimeoutMillis: 15000,
+      keepAlive: true,
+      keepAliveInitialDelayMillis: 10000,
+      allowExitOnIdle: true,
     });
 
-    global._postgresPool.on('error', (err) => {
-      console.error('Unexpected error on idle SQL pool client:', err);
+    global._postgresPool.on('error', (err: Error & { code?: string }) => {
+      const msg = err?.message ?? '';
+      const isIdleDisconnect =
+        msg.includes('Connection terminated unexpectedly') ||
+        msg.includes('terminating connection') ||
+        err?.code === 'ECONNRESET' ||
+        err?.code === 'ETIMEDOUT' ||
+        err?.code === '57P01';
+
+      if (isIdleDisconnect) {
+        // pg automatically evicts the dead client and opens a fresh one on the next query
+        console.warn(`Idle SQL pool client disconnected (${err?.code || 'terminated'}); pool will reconnect on next query.`);
+        return;
+      }
+
+      console.error('Unexpected error on idle SQL pool client:', err.message);
     });
   }
   return global._postgresPool;

@@ -157,7 +157,7 @@ export async function evaluateAndGetAchievements(userId: number) {
     }
 
     // Sustainability score grounded strictly in real consumption/waste/inventory metrics (0-100)
-    const efficiencyScore = totalTrackedKg > 0 ? Math.max(0, Math.round((1 - wasteRate / 100) * 60)) : 35;
+    const efficiencyScore = totalTrackedKg > 0 ? Math.max(0, Math.round((1 - wasteRate / 100) * 60)) : 0;
     const trackingScore = Math.min(20, items.length * 2);
     const badgeScore = Math.min(20, unlockedById.size * 4);
     const sustainabilityScore = Math.min(100, efficiencyScore + trackingScore + badgeScore);

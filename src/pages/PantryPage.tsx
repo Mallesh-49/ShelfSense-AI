@@ -62,6 +62,7 @@ export function PantryPage() {
   const [modalOpen, setModalOpen] = useState(false);
   const [editingItem, setEditingItem] = useState<PantryItemDTO | null>(null);
   const [form, setForm] = useState<ItemFormState>(DEFAULT_FORM);
+  const [formError, setFormError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
 
   const [nlText, setNlText] = useState('');
@@ -95,6 +96,7 @@ export function PantryPage() {
 
   const openAdd = () => {
     setEditingItem(null);
+    setFormError(null);
     setForm({
       ...DEFAULT_FORM,
       purchaseDate: getTodayInputDate(),
@@ -105,6 +107,7 @@ export function PantryPage() {
 
   const openEdit = (item: PantryItemDTO) => {
     setEditingItem(item);
+    setFormError(null);
     setForm({
       name: item.name,
       category: item.category,
@@ -123,11 +126,15 @@ export function PantryPage() {
     e.preventDefault();
     try {
       setSaving(true);
+      setFormError(null);
       setError(null);
       const payload = {
         ...form,
+        name: form.name.trim(),
         quantity: Number(form.quantity),
-        purchasePriceInr: Number(form.purchasePriceInr),
+        purchasePriceInr: form.purchasePriceInr.trim() === '' ? 0 : Number(form.purchasePriceInr),
+        purchaseDate: form.purchaseDate || getTodayInputDate(),
+        notes: form.notes.trim() || null,
       };
       const url = editingItem ? `/api/items/${editingItem.id}` : '/api/items';
       const method = editingItem ? 'PUT' : 'POST';
@@ -137,10 +144,10 @@ export function PantryPage() {
         throw new Error(body.error || 'Could not save grocery item.');
       }
       setModalOpen(false);
-      setFeedback(editingItem ? `Updated ${form.name}.` : `Added ${form.name} to your pantry.`);
+      setFeedback(editingItem ? `Updated ${payload.name}.` : `Added ${payload.name} to your pantry.`);
       await loadItems();
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Save failed.');
+      setFormError(err instanceof Error ? err.message : 'Save failed.');
     } finally {
       setSaving(false);
     }
@@ -201,15 +208,26 @@ export function PantryPage() {
       const parsed = await parseRes.json();
       const entries = Array.isArray(parsed.items) ? parsed.items : [];
       let addedCount = 0;
+      let firstFailure: string | null = null;
       for (const entry of entries) {
         const saveRes = await authFetch('/api/items', {
           method: 'POST',
           body: JSON.stringify(entry),
         });
-        if (saveRes.ok) addedCount += 1;
+        if (saveRes.ok) {
+          addedCount += 1;
+        } else if (!firstFailure) {
+          const body = await saveRes.json().catch(() => ({}));
+          firstFailure = body.error || 'Could not add one or more parsed items.';
+        }
       }
       setNlText('');
-      setFeedback(`Added ${addedCount} item${addedCount === 1 ? '' : 's'} from your note.`);
+      if (addedCount > 0) {
+        setFeedback(`Added ${addedCount} item${addedCount === 1 ? '' : 's'} from your note.`);
+      }
+      if (firstFailure) {
+        setError(firstFailure);
+      }
       await loadItems();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Quick add failed.');
@@ -461,6 +479,12 @@ export function PantryPage() {
                 <X className="h-5 w-5" />
               </button>
             </div>
+
+            {formError && (
+              <div className="mt-4 rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-xs font-medium text-red-800">
+                {formError}
+              </div>
+            )}
 
             <div className="mt-5 grid grid-cols-1 gap-4 sm:grid-cols-2">
               <div className="sm:col-span-2">
