@@ -520,6 +520,7 @@ app.post('/api/consumption', requireAuth, async (req: AuthRequest, res) => {
 
     const d = parsed.data;
     let computedValue = d.estimatedValueInr;
+    let linkedPantryItemId: number | null = null;
 
     if (d.pantryItemId) {
       const [item] = await db
@@ -529,6 +530,7 @@ app.post('/api/consumption', requireAuth, async (req: AuthRequest, res) => {
         .limit(1);
 
       if (item) {
+        linkedPantryItemId = item.id;
         const currentQty = safeNumber(item.quantity);
         const totalPrice = safeNumber(item.purchasePriceInr);
         if (!computedValue && currentQty > 0) {
@@ -538,6 +540,7 @@ app.post('/api/consumption', requireAuth, async (req: AuthRequest, res) => {
           const remaining = currentQty - d.quantity;
           if (remaining <= 0.01) {
             await db.delete(pantryItems).where(and(eq(pantryItems.id, item.id), eq(pantryItems.userId, user.id)));
+            linkedPantryItemId = null;
           } else {
             const newPrice = currentQty > 0 ? (totalPrice * remaining) / currentQty : 0;
             await db
@@ -559,7 +562,7 @@ app.post('/api/consumption', requireAuth, async (req: AuthRequest, res) => {
       .insert(consumptionRecords)
       .values({
         userId: user.id,
-        pantryItemId: d.pantryItemId ?? null,
+        pantryItemId: linkedPantryItemId,
         itemName: d.itemName,
         category: d.category,
         recordType: d.recordType,
