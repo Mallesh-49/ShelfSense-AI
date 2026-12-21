@@ -1,7 +1,23 @@
 import { useEffect, useState, type FormEvent } from 'react';
+import { BellRing, Loader2, Mail } from 'lucide-react';
 import { useAuth } from '../context/AuthContext.tsx';
 import { authFetch } from '../lib/firebase.ts';
 import { DIETARY_PREFERENCES, INDIAN_CUISINES } from '../shared/constants.ts';
+
+interface EmailSchedulerStatus {
+  active: boolean;
+  intervalHours: number;
+  lastRunAt: string | null;
+  emailConfigured: boolean;
+  senderAddress: string | null;
+}
+
+interface DigestPreview {
+  to: string;
+  subject: string;
+  text: string;
+  itemCount: number;
+}
 
 export function SettingsPage() {
   const { profile, setProfileState } = useAuth();
@@ -18,6 +34,13 @@ export function SettingsPage() {
   const [feedback, setFeedback] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
+  const [alertStatus, setAlertStatus] = useState<EmailSchedulerStatus | null>(null);
+  const [checkingAlerts, setCheckingAlerts] = useState(false);
+  const [sendingDigest, setSendingDigest] = useState(false);
+  const [alertMessage, setAlertMessage] = useState<string | null>(null);
+  const [alertError, setAlertError] = useState<string | null>(null);
+  const [digestPreview, setDigestPreview] = useState<DigestPreview | null>(null);
+
   useEffect(() => {
     if (profile) {
       setDisplayName(profile.displayName);
@@ -30,6 +53,24 @@ export function SettingsPage() {
       setEmailNotifications(profile.emailNotifications);
     }
   }, [profile]);
+
+  useEffect(() => {
+    let active = true;
+    const loadStatus = async () => {
+      try {
+        const res = await authFetch('/api/notifications/email-status');
+        if (res.ok && active) {
+          setAlertStatus(await res.json());
+        }
+      } catch {
+        // Non-fatal status load
+      }
+    };
+    void loadStatus();
+    return () => {
+      active = false;
+    };
+  }, []);
 
   const handleSave = async (e: FormEvent) => {
     e.preventDefault();
@@ -61,6 +102,56 @@ export function SettingsPage() {
       setError(err instanceof Error ? err.message : 'Save failed.');
     } finally {
       setSaving(false);
+    }
+  };
+
+  const handleRunExpiryCheck = async () => {
+    try {
+      setCheckingAlerts(true);
+      setAlertError(null);
+      setAlertMessage(null);
+      const res = await authFetch('/api/notifications/run-check', { method: 'POST' });
+      const body = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(body.error || 'Could not run expiration check.');
+      }
+      setAlertMessage(
+        `Check complete: ${body.createdAlerts} new alert${body.createdAlerts === 1 ? '' : 's'} created, ${body.expiredCount} expired, ${body.expiringCount} expiring soon.${body.emailSent ? ' Email digest sent.' : ''}`,
+      );
+    } catch (err) {
+      setAlertError(err instanceof Error ? err.message : 'Expiry check failed.');
+    } finally {
+      setCheckingAlerts(false);
+    }
+  };
+
+  const handleSendDigest = async () => {
+    try {
+      setSendingDigest(true);
+      setAlertError(null);
+      setAlertMessage(null);
+      setDigestPreview(null);
+      const res = await authFetch('/api/notifications/send-digest', { method: 'POST' });
+      const body = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(body.error || 'Could not process expiration digest.');
+      }
+      if (body.preview) {
+        setDigestPreview(body.preview);
+      }
+      if (body.sent) {
+        setAlertMessage(`Expiration digest emailed to ${body.preview?.to || profile?.email}.`);
+      } else if (body.configured) {
+        setAlertError(body.reason || 'Could not send email digest. Check your SMTP credentials.');
+      } else {
+        setAlertMessage(
+          body.reason || 'Preview generated below. Configure SMTP secrets to send live emails.',
+        );
+      }
+    } catch (err) {
+      setAlertError(err instanceof Error ? err.message : 'Could not send digest email.');
+    } finally {
+      setSendingDigest(false);
     }
   };
 
@@ -193,7 +284,7 @@ export function SettingsPage() {
             onChange={(e) => setEmailNotifications(e.target.checked)}
             className="rounded border-slate-300 text-emerald-600 focus:ring-emerald-500"
           />
-          <span>Enable email notification preference for upcoming expirations</span>
+          <span>Send automated email digests when new items approach expiration</span>
         </label>
 
         <div className="flex justify-end border-t border-[#E2E8E5] pt-4">
@@ -206,6 +297,83 @@ export function SettingsPage() {
           </button>
         </div>
       </form>
+
+      {/* Automated Checks & Email Digest Panel */}
+      <section className="space-y-4 rounded-xl border border-[#E2E8E5] bg-white p-6">
+        <div>
+          <h2 className="text-base font-semibold text-slate-900">Automated &amp; email alerts</h2>
+          <p className="mt-1 text-xs leading-relaxed text-slate-600">
+            The server checks all tracked pantry items every{' '}
+            <span className="font-mono font-semibold tabular-nums">
+              {alertStatus?.intervalHours ?? 6}
+            </span>{' '}
+            hours without creating duplicate alerts.
+            {alertStatus?.emailConfigured
+              ? ` Live SMTP digests send from ${alertStatus.senderAddress || 'configured sender'}.`
+              : ' To deliver live emails, add SMTP_HOST, SMTP_USER, SMTP_PASS, and optional SMTP_FROM in Settings > Secrets.'}
+          </p>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-3">
+          <button
+            type="button"
+            onClick={() => void handleRunExpiryCheck()}
+            disabled={checkingAlerts}
+            className="inline-flex items-center gap-2 rounded-lg border border-[#E2E8E5] bg-white px-4 py-2 text-xs font-semibold text-slate-800 hover:bg-slate-50 disabled:opacity-60"
+          >
+            {checkingAlerts ? (
+              <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+            ) : (
+              <BellRing className="h-3.5 w-3.5 text-emerald-700" aria-hidden="true" />
+            )}
+            <span>{checkingAlerts ? 'Checking…' : 'Run expiry check now'}</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => void handleSendDigest()}
+            disabled={sendingDigest}
+            className="inline-flex items-center gap-2 rounded-lg bg-emerald-600 px-4 py-2 text-xs font-semibold text-white hover:bg-emerald-700 disabled:opacity-60"
+          >
+            {sendingDigest ? (
+              <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+            ) : (
+              <Mail className="h-3.5 w-3.5" aria-hidden="true" />
+            )}
+            <span>
+              {sendingDigest
+                ? 'Preparing…'
+                : alertStatus?.emailConfigured
+                  ? 'Send digest email now'
+                  : 'Preview digest email'}
+            </span>
+          </button>
+        </div>
+
+        {alertMessage && (
+          <div className="rounded-lg border border-emerald-200 bg-emerald-50 px-4 py-2.5 text-xs font-medium text-emerald-800">
+            {alertMessage}
+          </div>
+        )}
+        {alertError && (
+          <div className="rounded-lg border border-red-200 bg-red-50 px-4 py-2.5 text-xs font-medium text-red-800">
+            {alertError}
+          </div>
+        )}
+
+        {digestPreview && (
+          <div className="rounded-lg border border-[#E2E8E5] bg-[#F8FAF9] p-4">
+            <p className="text-xs font-semibold text-slate-900">
+              Subject: {digestPreview.subject}
+            </p>
+            <p className="mt-0.5 text-[11px] text-slate-500">To: {digestPreview.to}</p>
+            <pre className="mt-3 whitespace-pre-wrap font-sans text-xs leading-relaxed text-slate-700">
+              {digestPreview.text}
+            </pre>
+          </div>
+        )}
+      </section>
     </div>
   );
 }
+

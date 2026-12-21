@@ -442,3 +442,234 @@ export async function answerPantryQuery(
   });
   return interaction.output_text?.trim() || 'No response generated. Please try rephrasing your question.';
 }
+
+export const ALLOWED_IMAGE_MIME_TYPES = ['image/jpeg', 'image/png', 'image/webp'] as const;
+export type AllowedImageMimeType = (typeof ALLOWED_IMAGE_MIME_TYPES)[number];
+
+export interface DetectedGroceryItem {
+  name: string;
+  category: (typeof PANTRY_CATEGORIES)[number];
+  quantity: number;
+  unit: (typeof PANTRY_UNITS)[number];
+  purchasePriceInr: number;
+  purchaseDate: string;
+  expirationDate: string;
+  storageLocation: string;
+  notes?: string;
+}
+
+const visionGrocerySchema = z.object({
+  storeName: z.string().optional().nullable(),
+  items: z.array(
+    z.object({
+      name: z.string().min(1),
+      category: z.enum(PANTRY_CATEGORIES),
+      quantity: z.number().positive(),
+      unit: z.enum(PANTRY_UNITS),
+      purchasePriceInr: z.number().min(0),
+      daysUntilExpiry: z.number().int().min(1).max(730),
+      storageLocation: z.string().min(1),
+      notes: z.string().optional().nullable(),
+    }),
+  ),
+});
+
+function formatVisionItems(validated: z.infer<typeof visionGrocerySchema>): DetectedGroceryItem[] {
+  const today = getTodayIso();
+  return validated.items.map((item) => ({
+    name: item.name.trim(),
+    category: item.category,
+    quantity: Number(item.quantity.toFixed(2)),
+    unit: item.unit,
+    purchasePriceInr: Number(item.purchasePriceInr.toFixed(2)),
+    purchaseDate: today,
+    expirationDate: addDaysIso(today, Math.min(item.daysUntilExpiry, 730)),
+    storageLocation: item.storageLocation.trim() || 'Refrigerator',
+    notes: item.notes?.trim() || undefined,
+  }));
+}
+
+function getGroceryVisionSchema() {
+  return {
+    type: 'object',
+    properties: {
+      storeName: { type: 'string' },
+      items: {
+        type: 'array',
+        items: {
+          type: 'object',
+          properties: {
+            name: { type: 'string' },
+            category: { type: 'string', enum: [...PANTRY_CATEGORIES] },
+            quantity: { type: 'number' },
+            unit: { type: 'string', enum: [...PANTRY_UNITS] },
+            purchasePriceInr: { type: 'number' },
+            daysUntilExpiry: { type: 'integer' },
+            storageLocation: { type: 'string' },
+            notes: { type: 'string' },
+          },
+          required: ['name', 'category', 'quantity', 'unit', 'purchasePriceInr', 'daysUntilExpiry', 'storageLocation'],
+        },
+      },
+    },
+    required: ['items'],
+  };
+}
+
+export async function scanGroceryReceipt(
+  base64Data: string,
+  mimeType: AllowedImageMimeType,
+): Promise<{ storeName: string | null; items: DetectedGroceryItem[] }> {
+  const ai = getGeminiClient();
+  if (!ai) {
+    throw new Error('Gemini API key is not configured. Please check Settings > Secrets to enable receipt scanning.');
+  }
+
+  const interaction = await ai.interactions.create({
+    model: 'gemini-helium',
+    system_instruction:
+      'You are an OCR specialist for Indian grocery bills and supermarket receipts (such as DMart, BigBasket, Blinkit, Reliance Smart, Spencer\'s, and local kirana stores). Extract only edible grocery/food items (ignore carry bags, GST totals, discounts, subtotals, phone numbers, and store addresses). Normalize abbreviated product names into clean readable Indian grocery names, convert units to the allowed list, extract line-item INR prices, and estimate realistic shelf-life days in an Indian kitchen.',
+    input: [
+      {
+        type: 'image',
+        mime_type: mimeType,
+        data: base64Data,
+      },
+      {
+        type: 'text',
+        text: `Extract every grocery food item from this receipt. Allowed categories: ${PANTRY_CATEGORIES.join(', ')}. Allowed units: ${PANTRY_UNITS.join(', ')}. Storage locations: Refrigerator, Freezer, Pantry Shelf, Spice Rack, Vegetable Basket, Countertop. If the image is not a readable receipt, return an empty items array.`,
+      },
+    ],
+    store: false,
+    response_format: {
+      type: 'text',
+      mime_type: 'application/json',
+      schema: getGroceryVisionSchema(),
+    },
+  });
+
+  const raw = interaction.output_text?.trim();
+  if (!raw) {
+    throw new Error('No receipt details could be extracted. Try uploading a clearer, well-lit photo.');
+  }
+
+  const validated = visionGrocerySchema.parse(JSON.parse(raw));
+  return {
+    storeName: validated.storeName?.trim() || null,
+    items: formatVisionItems(validated),
+  };
+}
+
+export async function recognizeGroceriesFromImage(
+  base64Data: string,
+  mimeType: AllowedImageMimeType,
+): Promise<{ items: DetectedGroceryItem[] }> {
+  const ai = getGeminiClient();
+  if (!ai) {
+    throw new Error('Gemini API key is not configured. Please check Settings > Secrets to enable image recognition.');
+  }
+
+  const interaction = await ai.interactions.create({
+    model: 'gemini-helium',
+    system_instruction:
+      'You identify visible food items and Indian household groceries from photos of countertops, grocery bags, refrigerators, or pantry shelves. Group duplicates into one item with an estimated count/weight. Provide realistic Indian INR purchase price estimates and typical shelf-life days in an Indian kitchen.',
+    input: [
+      {
+        type: 'image',
+        mime_type: mimeType,
+        data: base64Data,
+      },
+      {
+        type: 'text',
+        text: `Identify all clearly visible grocery food items in this photo. Allowed categories: ${PANTRY_CATEGORIES.join(', ')}. Allowed units: ${PANTRY_UNITS.join(', ')}. Storage locations: Refrigerator, Freezer, Pantry Shelf, Spice Rack, Vegetable Basket, Countertop. Return an empty items array if no food items are visible.`,
+      },
+    ],
+    store: false,
+    response_format: {
+      type: 'text',
+      mime_type: 'application/json',
+      schema: getGroceryVisionSchema(),
+    },
+  });
+
+  const raw = interaction.output_text?.trim();
+  if (!raw) {
+    throw new Error('Could not recognize any groceries from this image.');
+  }
+
+  const validated = visionGrocerySchema.parse(JSON.parse(raw));
+  return {
+    items: formatVisionItems(validated),
+  };
+}
+
+const barcodeVisionSchema = z.object({
+  barcode: z.string().nullable().optional(),
+  productName: z.string().nullable().optional(),
+  category: z.enum(PANTRY_CATEGORIES).nullable().optional(),
+  quantity: z.number().positive().nullable().optional(),
+  unit: z.enum(PANTRY_UNITS).nullable().optional(),
+  estimatedPriceInr: z.number().min(0).nullable().optional(),
+  daysUntilExpiry: z.number().int().min(1).max(730).nullable().optional(),
+  storageLocation: z.string().nullable().optional(),
+});
+
+export async function readBarcodeFromImage(
+  base64Data: string,
+  mimeType: AllowedImageMimeType,
+) {
+  const ai = getGeminiClient();
+  if (!ai) {
+    throw new Error('Gemini API key is not configured. Enter the barcode digits manually or check Settings > Secrets.');
+  }
+
+  const interaction = await ai.interactions.create({
+    model: 'gemini-helium',
+    system_instruction:
+      'Read any visible EAN-8, EAN-13, UPC-A, or UPC-E barcode digits and packaged food label details from the image.',
+    input: [
+      {
+        type: 'image',
+        mime_type: mimeType,
+        data: base64Data,
+      },
+      {
+        type: 'text',
+        text: `Read the barcode digits (digits only, no spaces) and product name/size if visible. Allowed categories: ${PANTRY_CATEGORIES.join(', ')}. Allowed units: ${PANTRY_UNITS.join(', ')}.`,
+      },
+    ],
+    store: false,
+    response_format: {
+      type: 'text',
+      mime_type: 'application/json',
+      schema: {
+        type: 'object',
+        properties: {
+          barcode: { type: 'string' },
+          productName: { type: 'string' },
+          category: { type: 'string' },
+          quantity: { type: 'number' },
+          unit: { type: 'string' },
+          estimatedPriceInr: { type: 'number' },
+          daysUntilExpiry: { type: 'integer' },
+          storageLocation: { type: 'string' },
+        },
+      },
+    },
+  });
+
+  const raw = interaction.output_text?.trim();
+  if (!raw) {
+    return { barcode: null, productName: null };
+  }
+  const parsed = barcodeVisionSchema.safeParse(JSON.parse(raw));
+  if (!parsed.success) {
+    return { barcode: null, productName: null };
+  }
+  const cleanDigits = parsed.data.barcode?.replace(/\D/g, '') || null;
+  return {
+    ...parsed.data,
+    barcode: cleanDigits && cleanDigits.length >= 8 && cleanDigits.length <= 14 ? cleanDigits : null,
+  };
+}
+

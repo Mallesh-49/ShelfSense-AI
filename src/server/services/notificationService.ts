@@ -7,12 +7,12 @@ export async function syncExpirationNotificationForItem(
   userId: number,
   item: typeof pantryItems.$inferSelect,
   alertDays = 7,
-): Promise<void> {
+): Promise<typeof notifications.$inferSelect | null> {
   const days = getDaysRemaining(item.expirationDate);
   const status = getExpirationStatus(days);
 
   if (status === 'fresh' && days > alertDays) {
-    return;
+    return null;
   }
 
   let severity: 'warning' | 'urgent' | 'expired' = 'warning';
@@ -33,13 +33,13 @@ export async function syncExpirationNotificationForItem(
     title = `${item.name} expiring in ${days} days`;
     message = `Plan a meal with ${item.quantity} ${item.unit} of ${item.name} stored in ${item.storageLocation}.`;
   } else {
-    return;
+    return null;
   }
 
   // Deduplicated per user, item, expiration date, and severity bucket
   const eventKey = `expiry:${item.id}:${item.expirationDate}:${severity}`;
 
-  await db
+  const [inserted] = await db
     .insert(notifications)
     .values({
       userId,
@@ -52,16 +52,27 @@ export async function syncExpirationNotificationForItem(
     })
     .onConflictDoNothing({
       target: [notifications.userId, notifications.eventKey],
-    });
+    })
+    .returning();
+
+  return inserted ?? null;
 }
 
-export async function syncExpirationNotifications(userId: number, alertDays = 7): Promise<void> {
+export async function syncExpirationNotifications(
+  userId: number,
+  alertDays = 7,
+): Promise<Array<typeof notifications.$inferSelect>> {
   try {
     const items = await db.select().from(pantryItems).where(eq(pantryItems.userId, userId));
+    const newlyCreated: Array<typeof notifications.$inferSelect> = [];
 
     for (const item of items) {
-      await syncExpirationNotificationForItem(userId, item, alertDays);
+      const created = await syncExpirationNotificationForItem(userId, item, alertDays);
+      if (created) {
+        newlyCreated.push(created);
+      }
     }
+    return newlyCreated;
   } catch (error) {
     console.error('Failed to sync expiration notifications:', error);
     throw new Error('Could not refresh expiration notifications.', { cause: error });

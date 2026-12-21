@@ -8,6 +8,7 @@ import {
   LogOut,
   Menu,
   Package,
+  RefreshCw,
   Settings,
   ShoppingBasket,
   Trash2,
@@ -42,6 +43,7 @@ export function AppLayout({ children }: { children: ReactNode }) {
   const [notifOpen, setNotifOpen] = useState(false);
   const [notifications, setNotifications] = useState<NotificationRow[]>([]);
   const [unreadCount, setUnreadCount] = useState(0);
+  const [checkingAlerts, setCheckingAlerts] = useState(false);
 
   const loadNotifications = async () => {
     try {
@@ -75,6 +77,16 @@ export function AppLayout({ children }: { children: ReactNode }) {
     if (res.ok) {
       setNotifications((prev) => prev.map((n) => ({ ...n, isRead: true })));
       setUnreadCount(0);
+    }
+  };
+
+  const handleRefreshAlerts = async () => {
+    try {
+      setCheckingAlerts(true);
+      await authFetch('/api/notifications/run-check', { method: 'POST' });
+      await loadNotifications();
+    } finally {
+      setCheckingAlerts(false);
     }
   };
 
@@ -218,6 +230,15 @@ export function AppLayout({ children }: { children: ReactNode }) {
                 </p>
               </div>
               <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => void handleRefreshAlerts()}
+                  disabled={checkingAlerts}
+                  className="rounded-lg p-1.5 text-slate-500 hover:bg-slate-100 hover:text-slate-900 disabled:opacity-50"
+                  aria-label="Check for new expiration alerts"
+                >
+                  <RefreshCw className={`h-4 w-4 ${checkingAlerts ? 'animate-spin' : ''}`} />
+                </button>
                 {unreadCount > 0 && (
                   <button
                     type="button"

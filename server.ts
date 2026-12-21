@@ -31,13 +31,25 @@ import {
   syncExpirationNotificationForItem,
   syncExpirationNotifications,
 } from './src/server/services/notificationService.ts';
+import {
+  getSchedulerStatus,
+  getUserExpiringDigestItems,
+  runExpirationCheckForUser,
+  startExpirationScheduler,
+} from './src/server/services/alertScheduler.ts';
+import { sendExpirationDigestEmail } from './src/server/services/emailService.ts';
 import { evaluateAndGetAchievements } from './src/server/services/gamificationService.ts';
 import {
+  ALLOWED_IMAGE_MIME_TYPES,
   answerPantryQuery,
   generateSmartRecipes,
   generateSmartShoppingSuggestions,
   parseNaturalLanguageGroceries,
+  readBarcodeFromImage,
+  recognizeGroceriesFromImage,
+  scanGroceryReceipt,
 } from './src/server/services/geminiService.ts';
+import { lookupBarcodeProduct } from './src/server/services/barcodeService.ts';
 import { generateRuleBasedRecipes } from './src/server/services/ruleBasedRecipes.ts';
 import {
   DIETARY_PREFERENCES,
@@ -52,6 +64,9 @@ const __dirname = path.dirname(__filename);
 const app = express();
 const PORT = Number(process.env['PORT'] || 3000);
 
+app.use('/api/ai/scan-receipt', express.json({ limit: '8mb' }));
+app.use('/api/ai/recognize-image', express.json({ limit: '8mb' }));
+app.use('/api/ai/read-barcode', express.json({ limit: '8mb' }));
 app.use(express.json({ limit: '1mb' }));
 
 // Helper to hydrate authenticated user row
@@ -469,6 +484,121 @@ app.post('/api/ai/parse-groceries', requireAuth, async (req: AuthRequest, res) =
   } catch (error) {
     console.error('Natural language grocery parsing error:', error);
     sendError(res, 500, 'Could not parse grocery text right now.');
+  }
+});
+
+// Shared validator for base64 image uploads
+const imagePayloadSchema = z.object({
+  imageBase64: z.string().min(100, 'Image data is empty or too small.').max(8_000_000, 'Image is too large (max ~5 MB).'),
+  mimeType: z.enum(ALLOWED_IMAGE_MIME_TYPES),
+});
+
+function extractCleanBase64(input: string): string {
+  const commaIdx = input.indexOf(',');
+  const raw = input.startsWith('data:') && commaIdx !== -1 ? input.slice(commaIdx + 1) : input;
+  return raw.replace(/\s+/g, '');
+}
+
+// Receipt OCR scanning (Gemini multimodal)
+app.post('/api/ai/scan-receipt', requireAuth, async (req: AuthRequest, res) => {
+  try {
+    const parsed = imagePayloadSchema.safeParse(req.body);
+    if (!parsed.success) {
+      sendError(res, 400, parsed.error.issues[0]?.message || 'Upload a valid JPEG, PNG, or WebP receipt image.');
+      return;
+    }
+    const cleanData = extractCleanBase64(parsed.data.imageBase64);
+    const result = await scanGroceryReceipt(cleanData, parsed.data.mimeType);
+    res.json(result);
+  } catch (error) {
+    console.error('Receipt OCR error:', error);
+    const msg = error instanceof Error ? error.message : 'Could not scan receipt image.';
+    sendError(res, msg.includes('Gemini API key') ? 503 : 500, msg);
+  }
+});
+
+// Grocery photo / image recognition (Gemini multimodal)
+app.post('/api/ai/recognize-image', requireAuth, async (req: AuthRequest, res) => {
+  try {
+    const parsed = imagePayloadSchema.safeParse(req.body);
+    if (!parsed.success) {
+      sendError(res, 400, parsed.error.issues[0]?.message || 'Upload a valid JPEG, PNG, or WebP grocery photo.');
+      return;
+    }
+    const cleanData = extractCleanBase64(parsed.data.imageBase64);
+    const result = await recognizeGroceriesFromImage(cleanData, parsed.data.mimeType);
+    res.json(result);
+  } catch (error) {
+    console.error('Grocery image recognition error:', error);
+    const msg = error instanceof Error ? error.message : 'Could not recognize groceries from this photo.';
+    sendError(res, msg.includes('Gemini API key') ? 503 : 500, msg);
+  }
+});
+
+// Read barcode digits + product label from photo (Gemini fallback when live camera BarcodeDetector isn't available)
+app.post('/api/ai/read-barcode', requireAuth, async (req: AuthRequest, res) => {
+  try {
+    const parsed = imagePayloadSchema.safeParse(req.body);
+    if (!parsed.success) {
+      sendError(res, 400, parsed.error.issues[0]?.message || 'Upload a valid JPEG, PNG, or WebP barcode image.');
+      return;
+    }
+    const cleanData = extractCleanBase64(parsed.data.imageBase64);
+    const vision = await readBarcodeFromImage(cleanData, parsed.data.mimeType);
+    if (vision.barcode) {
+      const lookup = await lookupBarcodeProduct(vision.barcode);
+      if (lookup.found && lookup.item) {
+        res.json({
+          found: true,
+          barcode: lookup.barcode,
+          source: 'open_food_facts',
+          item: lookup.item,
+        });
+        return;
+      }
+    }
+    if (vision.productName) {
+      const today = getTodayIso();
+      res.json({
+        found: true,
+        barcode: vision.barcode ?? '',
+        source: 'ai_label',
+        item: {
+          name: vision.productName,
+          category: vision.category ?? 'Other',
+          quantity: vision.quantity ?? 1,
+          unit: vision.unit ?? 'packets',
+          purchasePriceInr: vision.estimatedPriceInr ?? 0,
+          purchaseDate: today,
+          expirationDate: addDaysIso(today, vision.daysUntilExpiry ?? 60),
+          storageLocation: vision.storageLocation ?? 'Pantry Shelf',
+          notes: vision.barcode ? `Barcode: ${vision.barcode}` : 'Scanned from package label',
+        },
+      });
+      return;
+    }
+    res.json({
+      found: false,
+      barcode: vision.barcode ?? '',
+      source: 'not_found',
+      item: null,
+    });
+  } catch (error) {
+    console.error('Barcode image read error:', error);
+    const msg = error instanceof Error ? error.message : 'Could not read barcode from image.';
+    sendError(res, msg.includes('Gemini API key') ? 503 : 500, msg);
+  }
+});
+
+// Direct barcode lookup via Open Food Facts
+app.get('/api/barcode/:code', requireAuth, async (req: AuthRequest, res) => {
+  try {
+    const rawCode = String(req.params['code'] ?? '');
+    const result = await lookupBarcodeProduct(rawCode);
+    res.json(result);
+  } catch (error) {
+    const msg = error instanceof Error ? error.message : 'Invalid barcode.';
+    sendError(res, 400, msg);
   }
 });
 
@@ -1167,6 +1297,38 @@ app.get('/api/notifications', requireAuth, async (req: AuthRequest, res) => {
   }
 });
 
+app.get('/api/notifications/email-status', requireAuth, async (_req: AuthRequest, res) => {
+  res.json(getSchedulerStatus());
+});
+
+app.post('/api/notifications/run-check', requireAuth, async (req: AuthRequest, res) => {
+  try {
+    const user = await resolveDbUser(req);
+    const result = await runExpirationCheckForUser(user.id, { sendEmailIfNew: true });
+    res.json(result);
+  } catch (error) {
+    console.error('Manual expiration check failed:', error);
+    sendError(res, 500, 'Could not run expiration check right now.');
+  }
+});
+
+app.post('/api/notifications/send-digest', requireAuth, async (req: AuthRequest, res) => {
+  try {
+    const user = await resolveDbUser(req);
+    if (!user.email) {
+      sendError(res, 400, 'No email address is attached to this account.');
+      return;
+    }
+    const items = await getUserExpiringDigestItems(user.id, user.expiryAlertDays);
+    const result = await sendExpirationDigestEmail(user.email, user.displayName, items);
+    res.json(result);
+  } catch (error) {
+    console.error('Failed to send expiration digest email:', error);
+    const msg = error instanceof Error ? error.message : 'Could not send expiration digest email.';
+    sendError(res, 502, msg);
+  }
+});
+
 app.put('/api/notifications/read-all', requireAuth, async (req: AuthRequest, res) => {
   try {
     const user = await resolveDbUser(req);
@@ -1449,6 +1611,7 @@ async function startServer() {
 
   app.listen(PORT, '0.0.0.0', () => {
     console.log(`Smart Pantry AI server listening on http://0.0.0.0:${PORT}`);
+    startExpirationScheduler();
   });
 }
 

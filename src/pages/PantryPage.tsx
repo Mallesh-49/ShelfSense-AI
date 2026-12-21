@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState, type FormEvent } from 'react';
-import { Pencil, Plus, Search, Trash2, Wand2, X } from 'lucide-react';
+import { Pencil, Plus, Search, Trash2, X } from 'lucide-react';
+import { AdvancedGroceryInput } from '../components/AdvancedGroceryInput.tsx';
 import { authFetch } from '../lib/firebase.ts';
 import {
   addDaysInputDate,
@@ -64,9 +65,6 @@ export function PantryPage() {
   const [form, setForm] = useState<ItemFormState>(DEFAULT_FORM);
   const [formError, setFormError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
-
-  const [nlText, setNlText] = useState('');
-  const [nlLoading, setNlLoading] = useState(false);
 
   const loadItems = useCallback(async () => {
     try {
@@ -194,48 +192,6 @@ export function PantryPage() {
     }
   };
 
-  const handleNaturalLanguageAdd = async (e: FormEvent) => {
-    e.preventDefault();
-    if (!nlText.trim()) return;
-    try {
-      setNlLoading(true);
-      setError(null);
-      const parseRes = await authFetch('/api/ai/parse-groceries', {
-        method: 'POST',
-        body: JSON.stringify({ text: nlText.trim() }),
-      });
-      if (!parseRes.ok) throw new Error('Could not parse grocery text.');
-      const parsed = await parseRes.json();
-      const entries = Array.isArray(parsed.items) ? parsed.items : [];
-      let addedCount = 0;
-      let firstFailure: string | null = null;
-      for (const entry of entries) {
-        const saveRes = await authFetch('/api/items', {
-          method: 'POST',
-          body: JSON.stringify(entry),
-        });
-        if (saveRes.ok) {
-          addedCount += 1;
-        } else if (!firstFailure) {
-          const body = await saveRes.json().catch(() => ({}));
-          firstFailure = body.error || 'Could not add one or more parsed items.';
-        }
-      }
-      setNlText('');
-      if (addedCount > 0) {
-        setFeedback(`Added ${addedCount} item${addedCount === 1 ? '' : 's'} from your note.`);
-      }
-      if (firstFailure) {
-        setError(firstFailure);
-      }
-      await loadItems();
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Quick add failed.');
-    } finally {
-      setNlLoading(false);
-    }
-  };
-
   return (
     <div className="space-y-6">
       <div className="flex flex-col justify-between gap-4 sm:flex-row sm:items-end">
@@ -255,29 +211,13 @@ export function PantryPage() {
         </button>
       </div>
 
-      {/* Natural Language Quick Add */}
-      <form
-        onSubmit={handleNaturalLanguageAdd}
-        className="flex flex-col gap-3 rounded-xl border border-[#E2E8E5] bg-white p-4 sm:flex-row sm:items-center"
-      >
-        <div className="flex flex-1 items-center gap-3 min-w-0">
-          <Wand2 className="h-4 w-4 shrink-0 text-emerald-600" aria-hidden="true" />
-          <input
-            type="text"
-            value={nlText}
-            onChange={(e) => setNlText(e.target.value)}
-            placeholder='Quick add by sentence: "Bought 2 kg onions for ₹90 and 1 litre milk"'
-            className="w-full bg-transparent text-sm text-slate-900 placeholder:text-slate-400 focus:outline-none"
-          />
-        </div>
-        <button
-          type="submit"
-          disabled={nlLoading || !nlText.trim()}
-          className="rounded-lg border border-[#E2E8E5] bg-[#F8FAF9] px-4 py-2 text-xs font-semibold text-slate-800 transition-colors hover:bg-emerald-50 hover:text-emerald-800 disabled:opacity-50 whitespace-nowrap shrink-0"
-        >
-          {nlLoading ? 'Adding…' : 'Parse & add'}
-        </button>
-      </form>
+      {/* Advanced Grocery Input (Quick Text, Barcode, Receipt OCR, Photo Recognition) */}
+      <AdvancedGroceryInput
+        onItemsAdded={async (msg) => {
+          setFeedback(msg);
+          await loadItems();
+        }}
+      />
 
       {feedback && (
         <div className="flex items-center justify-between rounded-lg border border-emerald-200 bg-emerald-50 px-4 py-2.5 text-xs font-medium text-emerald-800">

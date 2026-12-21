@@ -3,6 +3,7 @@ import {
   useCallback,
   useContext,
   useEffect,
+  useRef,
   useState,
   type ReactNode,
 } from 'react';
@@ -14,6 +15,7 @@ interface AuthContextValue {
   user: User | null;
   profile: UserProfileDTO | null;
   loading: boolean;
+  signingIn: boolean;
   authError: string | null;
   signIn: () => Promise<void>;
   signOutUser: () => Promise<void>;
@@ -27,7 +29,9 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const [user, setUser] = useState<User | null>(null);
   const [profile, setProfile] = useState<UserProfileDTO | null>(null);
   const [loading, setLoading] = useState(true);
+  const [signingIn, setSigningIn] = useState(false);
   const [authError, setAuthError] = useState<string | null>(null);
+  const signInInFlightRef = useRef(false);
 
   const loadProfile = useCallback(async () => {
     try {
@@ -60,16 +64,28 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   }, [loadProfile]);
 
   const signIn = useCallback(async () => {
+    if (signInInFlightRef.current) {
+      return;
+    }
+    signInInFlightRef.current = true;
+    setSigningIn(true);
     try {
       setAuthError(null);
       await signInWithGoogle();
     } catch (err: unknown) {
-      console.error('Sign in failed:', err);
       const code = typeof err === 'object' && err && 'code' in err ? String((err as { code: string }).code) : '';
-      if (code === 'auth/popup-closed-by-user') {
+      if (code === 'auth/popup-closed-by-user' || code === 'auth/cancelled-popup-request') {
+        return;
+      }
+      console.error('Sign in failed:', err);
+      if (code === 'auth/popup-blocked') {
+        setAuthError('Sign-in popup was blocked by your browser. Please allow popups and try again.');
         return;
       }
       setAuthError(err instanceof Error ? err.message : 'Google sign-in failed. Please try again.');
+    } finally {
+      signInInFlightRef.current = false;
+      setSigningIn(false);
     }
   }, []);
 
@@ -84,6 +100,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         user,
         profile,
         loading,
+        signingIn,
         authError,
         signIn,
         signOutUser,

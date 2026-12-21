@@ -18,7 +18,7 @@ const CUISINES = [
 ];
 
 export function LandingPage() {
-  const { signIn, authError } = useAuth();
+  const { signIn, signingIn, authError } = useAuth();
 
   return (
     <div className="min-h-screen bg-[#F8FAF9] text-slate-900">
@@ -50,9 +50,10 @@ export function LandingPage() {
           <button
             type="button"
             onClick={signIn}
-            className="rounded-lg bg-emerald-600 px-4 py-2 text-xs font-semibold text-white transition-colors hover:bg-emerald-700 whitespace-nowrap shrink-0"
+            disabled={signingIn}
+            className="rounded-lg bg-emerald-600 px-4 py-2 text-xs font-semibold text-white transition-colors hover:bg-emerald-700 disabled:opacity-60 whitespace-nowrap shrink-0"
           >
-            Sign in with Google
+            {signingIn ? 'Signing in…' : 'Sign in with Google'}
           </button>
         </div>
       </header>
@@ -89,9 +90,10 @@ export function LandingPage() {
                 <button
                   type="button"
                   onClick={signIn}
-                  className="inline-flex items-center gap-2 rounded-lg bg-emerald-600 px-6 py-3 text-sm font-semibold text-white transition-colors hover:bg-emerald-700 whitespace-nowrap"
+                  disabled={signingIn}
+                  className="inline-flex items-center gap-2 rounded-lg bg-emerald-600 px-6 py-3 text-sm font-semibold text-white transition-colors hover:bg-emerald-700 disabled:opacity-60 whitespace-nowrap"
                 >
-                  <span>Open your kitchen dashboard</span>
+                  <span>{signingIn ? 'Signing in…' : 'Open your kitchen dashboard'}</span>
                   <ArrowRight className="h-4 w-4" aria-hidden="true" />
                 </button>
                 <a
@@ -314,9 +316,10 @@ export function LandingPage() {
               <button
                 type="button"
                 onClick={signIn}
-                className="inline-flex items-center gap-2 rounded-lg bg-emerald-600 px-5 py-2.5 text-sm font-semibold text-white transition-colors hover:bg-emerald-700 whitespace-nowrap self-start md:self-auto"
+                disabled={signingIn}
+                className="inline-flex items-center gap-2 rounded-lg bg-emerald-600 px-5 py-2.5 text-sm font-semibold text-white transition-colors hover:bg-emerald-700 disabled:opacity-60 whitespace-nowrap self-start md:self-auto"
               >
-                <span>Start tracking for free</span>
+                <span>{signingIn ? 'Signing in…' : 'Start tracking for free'}</span>
                 <ArrowRight className="h-4 w-4" aria-hidden="true" />
               </button>
             </div>

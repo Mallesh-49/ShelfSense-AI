@@ -1,6 +1,6 @@
 {
   "name": "Smart Pantry AI",
   "description": "Intelligent food inventory, expiration tracking, waste reduction, and AI-powered Indian meal planning platform backed by PostgreSQL.",
-  "requestFramePermissions": [],
+  "requestFramePermissions": ["camera"],
   "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
 }
