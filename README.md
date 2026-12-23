@@ -2,6 +2,10 @@
 
 **Intelligent Food Inventory, Expiration Tracking & Waste Reduction Platform for Indian Households.**
 
+## Live Demo
+
+**[Open Smart Pantry AI →](https://ais-pre-ogkpvcm5s37esdbyruz26s-1022875775035.asia-northeast1.run.app)**
+
 > **Dual-Backend Note:** This live preview environment runs Node.js/TypeScript rather than a Java/JVM runtime, so the running preview uses **Express + TypeScript (`server.ts`)** backed by **Cloud SQL for PostgreSQL + Drizzle ORM + Firebase Authentication + Google Gemini API**. A complete, standalone **Java 21 + Spring Boot 3.4 + Spring Security + JWT + Flyway + PostgreSQL + OpenAPI + JUnit 5** backend is also included in **`/backend-springboot/`** for running locally with Maven.
 
 ## Architecture
