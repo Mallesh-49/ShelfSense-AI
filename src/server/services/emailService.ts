@@ -315,3 +315,142 @@ export async function sendHouseholdInviteEmail(
   return { sent: true, configured: true };
 }
 
+function getSafeAppUrl(): string | null {
+  const raw = cleanEnv('APP_URL');
+  if (!raw || raw === 'MY_APP_URL') return null;
+  try {
+    const parsed = new URL(raw);
+    if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
+      return parsed.toString().replace(/\/$/, '');
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+export function buildWelcomeEmail(displayName: string) {
+  const safeName = (displayName || 'Friend').trim();
+  const appUrl = getSafeAppUrl();
+  const subject = `Welcome to Smart Pantry AI, ${safeName}!`;
+
+  const lines = [
+    `Hi ${safeName},`,
+    '',
+    'Thank you for signing up for Smart Pantry AI! We are thrilled to have you in our kitchen.',
+    '',
+    'Smart Pantry AI helps you save money, cut food waste, and stress less about what to cook every day. Here is what you can do right away:',
+    '',
+    '1. Track your pantry effortlessly — Add groceries manually, type them in plain language, scan receipts, or snap a quick photo.',
+    '2. Never miss an expiry date — Get automatic email and browser push alerts whenever an item has 2 days or less left.',
+    '3. Cook smart with AI — Turn ingredients expiring soon into practical home-style Indian recipes tailored to your taste and budget.',
+    '4. Share and save together — Invite your household for live-synced pantries, shared shopping lists, and monthly budget reports (CSV & PDF).',
+    '',
+  ];
+  if (appUrl) {
+    lines.push(`Open your kitchen workspace: ${appUrl}`, '');
+  }
+  lines.push(
+    'If you ever want to adjust your cuisine, grocery budget, or alert preferences, head over to Settings anytime.',
+    '',
+    'Happy cooking and zero waste,',
+    'Smart Pantry AI',
+    'Made with love by Mallesh..',
+  );
+  const text = lines.join('\n');
+
+  const ctaHtml = appUrl
+    ? `<div style="margin:24px 0 8px;text-align:center;">
+         <a href="${escapeHtml(appUrl)}" style="display:inline-block;background:#059669;color:#ffffff;text-decoration:none;font-size:14px;font-weight:600;padding:12px 24px;border-radius:8px;">Open Smart Pantry AI</a>
+       </div>`
+    : '';
+
+  const html = `
+    <div style="font-family:Inter,system-ui,-apple-system,sans-serif;max-width:600px;margin:0 auto;padding:24px;background:#f8faf9;color:#0f172a;">
+      <div style="background:#ffffff;border:1px solid #e2e8e5;border-radius:14px;overflow:hidden;">
+        <div style="background:#059669;padding:24px 28px;color:#ffffff;">
+          <div style="font-size:12px;font-weight:600;letter-spacing:0.06em;text-transform:uppercase;opacity:0.9;">Smart Pantry AI</div>
+          <h1 style="margin:8px 0 0;font-size:22px;font-weight:700;line-height:1.3;">Welcome aboard, ${escapeHtml(safeName)}!</h1>
+        </div>
+        <div style="padding:28px;">
+          <p style="margin:0 0 14px;font-size:15px;line-height:1.6;color:#1e293b;">
+            Thank you for signing up for <strong>Smart Pantry AI</strong>! We&apos;re really glad to have you here.
+          </p>
+          <p style="margin:0 0 20px;font-size:14px;line-height:1.6;color:#475569;">
+            Your kitchen workspace is all set to help you stay ahead of expiry dates, save money on groceries, and turn everyday ingredients into delicious meals.
+          </p>
+
+          <div style="background:#f8faf9;border:1px solid #e2e8e5;border-radius:10px;padding:18px 20px;">
+            <p style="margin:0 0 12px;font-size:12px;font-weight:700;letter-spacing:0.05em;text-transform:uppercase;color:#047857;">
+              Here&apos;s what you can explore first
+            </p>
+            <ul style="margin:0;padding-left:18px;font-size:13.5px;line-height:1.7;color:#334155;">
+              <li><strong>Track your pantry effortlessly:</strong> Add items manually, type groceries naturally, scan a receipt, or upload a photo.</li>
+              <li><strong>Automatic expiry alerts:</strong> Receive email &amp; browser push reminders whenever an item is due in 2 days or less.</li>
+              <li><strong>AI Recipe Studio:</strong> Discover practical Indian home recipes built around ingredients you need to use first.</li>
+              <li><strong>Shared household &amp; budget insights:</strong> Invite family members, sync shopping lists live, and export monthly CSV/PDF budget summaries.</li>
+            </ul>
+          </div>
+
+          ${ctaHtml}
+
+          <p style="margin:22px 0 0;font-size:13px;line-height:1.6;color:#475569;">
+            You can customize your cuisine, dietary preference, monthly budget, and notification settings anytime inside <strong>Settings</strong>.
+          </p>
+
+          <div style="margin-top:24px;padding-top:16px;border-top:1px solid #e2e8e5;font-size:13px;color:#475569;">
+            <div>Happy cooking and zero waste,</div>
+            <div style="margin-top:4px;font-weight:700;color:#065f46;">Smart Pantry AI</div>
+            <div style="margin-top:4px;font-size:12px;color:#64748b;">Made with <span style="color:#e11d48;font-weight:600;">love</span> by <span style="color:#047857;font-weight:600;">Mallesh..</span></div>
+          </div>
+        </div>
+      </div>
+    </div>
+  `;
+
+  return { subject, text, html };
+}
+
+export async function sendWelcomeEmail(
+  to: string,
+  displayName: string,
+): Promise<{ sent: boolean; configured: boolean; reason?: string }> {
+  if (!to || !to.includes('@')) {
+    return { sent: false, configured: false, reason: 'No valid email address.' };
+  }
+
+  const cfg = getEmailConfigStatus();
+  if (!cfg.configured) {
+    return {
+      sent: false,
+      configured: false,
+      reason: 'SMTP settings are not configured in Settings > Secrets.',
+    };
+  }
+
+  const welcome = buildWelcomeEmail(displayName);
+  const transporter = nodemailer.createTransport({
+    host: cfg.host,
+    port: cfg.port,
+    secure: cfg.secure,
+    connectionTimeout: 10000,
+    greetingTimeout: 10000,
+    socketTimeout: 15000,
+    auth: {
+      user: cfg.user,
+      pass: cfg.pass,
+    },
+  });
+
+  await transporter.sendMail({
+    from: cfg.from || cfg.user,
+    to,
+    subject: welcome.subject,
+    text: welcome.text,
+    html: welcome.html,
+  });
+
+  return { sent: true, configured: true };
+}
+
+
