@@ -15,6 +15,7 @@ import {
   statusBadgeLabel,
   type DigestAlertItem,
 } from './emailService.ts';
+import { sendPushToHousehold, sendPushToUser } from './pushService.ts';
 
 export const EMAIL_URGENT_DAYS = 2;
 export const SCHEDULER_INTERVAL_HOURS = 6;
@@ -78,8 +79,12 @@ export function getSchedulerStatus() {
 export async function getUserExpiringDigestItems(
   userId: number,
   alertDays: number = EMAIL_URGENT_DAYS,
+  householdId?: number | null,
 ): Promise<DigestAlertItem[]> {
-  const rows = await db.select().from(pantryItems).where(eq(pantryItems.userId, userId));
+  const scopeFilter = householdId
+    ? eq(pantryItems.householdId, householdId)
+    : eq(pantryItems.userId, userId);
+  const rows = await db.select().from(pantryItems).where(scopeFilter);
   const result: DigestAlertItem[] = [];
 
   for (const item of rows) {
@@ -158,6 +163,51 @@ export async function checkAndSendUrgentEmailForItem(
   }
 }
 
+export async function checkAndSendUrgentEmailForHouseholdItem(
+  actingUserId: number,
+  householdId: number | null | undefined,
+  item: typeof pantryItems.$inferSelect,
+): Promise<UrgentItemEmailResult> {
+  // Also send browser push notifications to subscribed devices for <= 2-day items
+  const urgentCandidate = toUrgentDigestItem(item);
+  if (urgentCandidate) {
+    const label = statusBadgeLabel(urgentCandidate.digestItem);
+    const pushPayload = {
+      title: `${item.name} — ${label}`,
+      body: `${item.quantity} ${item.unit} in ${item.storageLocation} (expires ${item.expirationDate})`,
+      url: '/pantry',
+      tag: urgentCandidate.eventKey,
+    };
+    const pushPromise = householdId
+      ? sendPushToHousehold(householdId, pushPayload)
+      : sendPushToUser(actingUserId, pushPayload);
+    pushPromise.catch((err) => console.warn('Non-fatal push delivery failed:', err));
+  }
+
+  if (!householdId) {
+    return checkAndSendUrgentEmailForItem(actingUserId, item);
+  }
+  const members = await db
+    .select({ id: users.id })
+    .from(users)
+    .where(eq(users.householdId, householdId));
+
+  if (members.length === 0) {
+    return checkAndSendUrgentEmailForItem(actingUserId, item);
+  }
+
+  let primaryResult: UrgentItemEmailResult = { triggered: false, sent: false };
+  for (const member of members) {
+    const res = await checkAndSendUrgentEmailForItem(member.id, item);
+    if (member.id === actingUserId) {
+      primaryResult = res;
+    } else if (!primaryResult.sent && res.sent) {
+      primaryResult = res;
+    }
+  }
+  return primaryResult;
+}
+
 export async function runExpirationCheckForUser(
   userId: number,
   options: { sendEmailIfNew?: boolean } = {},
@@ -167,8 +217,13 @@ export async function runExpirationCheckForUser(
     throw new Error('User not found.');
   }
 
-  const newlyCreated = await syncExpirationNotifications(user.id, user.expiryAlertDays);
-  const digestItems = await getUserExpiringDigestItems(user.id, Math.max(user.expiryAlertDays, EMAIL_URGENT_DAYS));
+  const householdId = user.householdId;
+  const newlyCreated = await syncExpirationNotifications(user.id, user.expiryAlertDays, householdId);
+  const digestItems = await getUserExpiringDigestItems(
+    user.id,
+    Math.max(user.expiryAlertDays, EMAIL_URGENT_DAYS),
+    householdId,
+  );
   const allNotifs = await listUserNotifications(user.id);
   const unreadCount = allNotifs.filter((n) => !n.isRead).length;
 
@@ -177,7 +232,10 @@ export async function runExpirationCheckForUser(
   let emailReason: string | undefined;
 
   if (options.sendEmailIfNew && user.emailNotifications && user.email) {
-    const items = await db.select().from(pantryItems).where(eq(pantryItems.userId, user.id));
+    const scopeFilter = householdId
+      ? eq(pantryItems.householdId, householdId)
+      : eq(pantryItems.userId, user.id);
+    const items = await db.select().from(pantryItems).where(scopeFilter);
     const unsentUrgent: Array<NonNullable<ReturnType<typeof toUrgentDigestItem>>> = [];
 
     for (const item of items) {

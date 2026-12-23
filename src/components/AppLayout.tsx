@@ -12,10 +12,14 @@ import {
   Settings,
   ShoppingBasket,
   Trash2,
+  Users,
+  Wallet,
   X,
 } from 'lucide-react';
 import { useAuth } from '../context/AuthContext.tsx';
 import { authFetch } from '../lib/firebase.ts';
+import { OfflineIndicator } from './OfflineIndicator.tsx';
+import { PWAInstallButton } from './PWAInstallButton.tsx';
 
 interface NotificationRow {
   id: number;
@@ -33,6 +37,8 @@ const NAV_ITEMS = [
   { to: '/shopping-list', label: 'Shopping List', icon: ShoppingBasket },
   { to: '/waste-tracker', label: 'Waste Tracker', icon: Trash2 },
   { to: '/analytics', label: 'Analytics', icon: BarChart3 },
+  { to: '/budget', label: 'Budget', icon: Wallet },
+  { to: '/household', label: 'Household', icon: Users },
   { to: '/settings', label: 'Settings', icon: Settings },
 ];
 
@@ -93,11 +99,11 @@ export function AppLayout({ children }: { children: ReactNode }) {
   const currentNav = NAV_ITEMS.find((n) => location.pathname.startsWith(n.to));
 
   return (
-    <div className="flex min-h-screen bg-[#F8FAF9] text-slate-900">
+    <div className="flex min-h-screen bg-[#F8FAF9] text-slate-900 print:bg-white">
       {/* Mobile Sidebar Backdrop */}
       {sidebarOpen && (
         <div
-          className="fixed inset-0 z-40 bg-slate-900/25 lg:hidden"
+          className="fixed inset-0 z-40 bg-slate-900/25 lg:hidden print:hidden"
           onClick={() => setSidebarOpen(false)}
           aria-hidden="true"
         />
@@ -105,7 +111,7 @@ export function AppLayout({ children }: { children: ReactNode }) {
 
       {/* Sidebar */}
       <aside
-        className={`fixed inset-y-0 left-0 z-50 flex w-60 flex-col border-r border-[#E2E8E5] bg-white transition-transform duration-200 lg:static lg:translate-x-0 ${
+        className={`fixed inset-y-0 left-0 z-50 flex w-60 flex-col border-r border-[#E2E8E5] bg-white transition-transform duration-200 lg:static lg:translate-x-0 print:hidden ${
           sidebarOpen ? 'translate-x-0' : '-translate-x-full'
         }`}
       >
@@ -155,6 +161,9 @@ export function AppLayout({ children }: { children: ReactNode }) {
               {profile?.preferredCuisine || 'South Indian'} · {profile?.dietaryPreference || 'Vegetarian'}
             </p>
           </div>
+          <div className="mb-2">
+            <PWAInstallButton compact />
+          </div>
           <button
             type="button"
             onClick={signOutUser}
@@ -168,7 +177,7 @@ export function AppLayout({ children }: { children: ReactNode }) {
 
       {/* Main Content Area */}
       <div className="flex min-w-0 flex-1 flex-col">
-        <header className="sticky top-0 z-30 flex h-16 items-center justify-between gap-4 border-b border-[#E2E8E5] bg-white/95 px-4 backdrop-blur-sm sm:px-6 lg:px-8">
+        <header className="sticky top-0 z-30 flex h-16 items-center justify-between gap-4 border-b border-[#E2E8E5] bg-white/95 px-4 backdrop-blur-sm sm:px-6 lg:px-8 print:hidden">
           <div className="flex items-center gap-3 min-w-0">
             <button
               type="button"
@@ -306,6 +315,7 @@ export function AppLayout({ children }: { children: ReactNode }) {
           </div>
         </div>
       )}
+      <OfflineIndicator />
     </div>
   );
 }

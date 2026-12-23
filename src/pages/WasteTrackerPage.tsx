@@ -1,5 +1,6 @@
 import { useEffect, useState, type FormEvent } from 'react';
 import { authFetch } from '../lib/firebase.ts';
+import { useHouseholdSync } from '../hooks/useHouseholdSync.ts';
 import { formatDateShort, formatInr, getTodayInputDate } from '../lib/formatters.ts';
 import {
   PANTRY_CATEGORIES,
@@ -69,6 +70,10 @@ export function WasteTrackerPage() {
   useEffect(() => {
     loadData();
   }, [typeFilter]);
+
+  useHouseholdSync(['waste', 'pantry', 'household'], () => {
+    void loadData();
+  });
 
   const handleSelectPantryItem = (id: string) => {
     setSelectedPantryId(id);

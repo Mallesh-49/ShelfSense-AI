@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState, type FormEvent } from 'react';
 import { Pencil, Plus, Search, Trash2, X } from 'lucide-react';
 import { AdvancedGroceryInput } from '../components/AdvancedGroceryInput.tsx';
 import { authFetch } from '../lib/firebase.ts';
+import { useHouseholdSync } from '../hooks/useHouseholdSync.ts';
 import {
   addDaysInputDate,
   formatDateShort,
@@ -91,6 +92,10 @@ export function PantryPage() {
     const timer = setTimeout(loadItems, 180);
     return () => clearTimeout(timer);
   }, [loadItems]);
+
+  useHouseholdSync(['pantry', 'household'], () => {
+    void loadItems();
+  });
 
   const openAdd = () => {
     setEditingItem(null);
@@ -345,7 +350,13 @@ export function PantryPage() {
                   <tr key={item.id} className="hover:bg-slate-50/70">
                     <td className="px-5 py-3">
                       <p className="font-medium text-slate-900">{item.name}</p>
-                      {item.notes && <p className="truncate max-w-xs text-xs text-slate-500">{item.notes}</p>}
+                      {(item.notes || item.addedByName) && (
+                        <p className="truncate max-w-xs text-xs text-slate-500">
+                          {item.notes ? item.notes : ''}
+                          {item.notes && item.addedByName ? ' · ' : ''}
+                          {item.addedByName ? `Added by ${item.addedByName}` : ''}
+                        </p>
+                      )}
                     </td>
                     <td className="px-4 py-3 text-xs text-slate-600 whitespace-nowrap">{item.category}</td>
                     <td className="px-4 py-3 text-xs text-slate-600 whitespace-nowrap">{item.storageLocation}</td>

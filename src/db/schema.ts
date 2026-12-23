@@ -12,23 +12,57 @@ import {
   uniqueIndex,
 } from 'drizzle-orm/pg-core';
 
-export const users = pgTable('users', {
+export const households = pgTable('households', {
   id: serial('id').primaryKey(),
-  uid: text('uid').notNull().unique(),
-  email: text('email').notNull(),
-  displayName: text('display_name').notNull().default('Household Member'),
-  role: text('role').notNull().default('USER'),
-  preferredCuisine: text('preferred_cuisine').notNull().default('South Indian'),
-  dietaryPreference: text('dietary_preference').notNull().default('Vegetarian'),
-  householdSize: integer('household_size').notNull().default(4),
-  monthlyBudgetInr: numeric('monthly_budget_inr', { precision: 10, scale: 2 }).notNull().default('12000.00'),
-  monthlyWasteGoalKg: numeric('monthly_waste_goal_kg', { precision: 8, scale: 2 }).notNull().default('2.00'),
-  emailNotifications: boolean('email_notifications').notNull().default(true),
-  expiryAlertDays: integer('expiry_alert_days').notNull().default(5),
-  hasSeededSampleData: boolean('has_seeded_sample_data').notNull().default(false),
+  name: text('name').notNull().default('My Household'),
+  inviteCode: text('invite_code').notNull().unique(),
   createdAt: timestamp('created_at').defaultNow().notNull(),
   updatedAt: timestamp('updated_at').defaultNow().notNull(),
 });
+
+export const users = pgTable(
+  'users',
+  {
+    id: serial('id').primaryKey(),
+    uid: text('uid').notNull().unique(),
+    email: text('email').notNull(),
+    displayName: text('display_name').notNull().default('Household Member'),
+    role: text('role').notNull().default('USER'),
+    householdId: integer('household_id').references(() => households.id, { onDelete: 'set null' }),
+    householdRole: text('household_role').notNull().default('OWNER'), // 'OWNER' | 'MEMBER'
+    preferredCuisine: text('preferred_cuisine').notNull().default('South Indian'),
+    dietaryPreference: text('dietary_preference').notNull().default('Vegetarian'),
+    householdSize: integer('household_size').notNull().default(4),
+    monthlyBudgetInr: numeric('monthly_budget_inr', { precision: 10, scale: 2 }).notNull().default('12000.00'),
+    monthlyWasteGoalKg: numeric('monthly_waste_goal_kg', { precision: 8, scale: 2 }).notNull().default('2.00'),
+    emailNotifications: boolean('email_notifications').notNull().default(true),
+    expiryAlertDays: integer('expiry_alert_days').notNull().default(5),
+    hasSeededSampleData: boolean('has_seeded_sample_data').notNull().default(false),
+    createdAt: timestamp('created_at').defaultNow().notNull(),
+    updatedAt: timestamp('updated_at').defaultNow().notNull(),
+  },
+  (table) => [index('users_household_idx').on(table.householdId)],
+);
+
+export const householdInvites = pgTable(
+  'household_invites',
+  {
+    id: serial('id').primaryKey(),
+    householdId: integer('household_id')
+      .references(() => households.id, { onDelete: 'cascade' })
+      .notNull(),
+    email: text('email').notNull(),
+    invitedByUserId: integer('invited_by_user_id')
+      .references(() => users.id, { onDelete: 'cascade' })
+      .notNull(),
+    status: text('status').notNull().default('pending'), // 'pending' | 'accepted' | 'revoked'
+    createdAt: timestamp('created_at').defaultNow().notNull(),
+  },
+  (table) => [
+    uniqueIndex('household_invites_household_email_unique').on(table.householdId, table.email),
+    index('household_invites_email_idx').on(table.email),
+  ],
+);
 
 export const pantryItems = pgTable(
   'pantry_items',
@@ -37,6 +71,7 @@ export const pantryItems = pgTable(
     userId: integer('user_id')
       .references(() => users.id, { onDelete: 'cascade' })
       .notNull(),
+    householdId: integer('household_id').references(() => households.id, { onDelete: 'set null' }),
     name: text('name').notNull(),
     category: text('category').notNull(),
     quantity: numeric('quantity', { precision: 10, scale: 2 }).notNull(),
@@ -51,6 +86,7 @@ export const pantryItems = pgTable(
   },
   (table) => [
     index('pantry_items_user_idx').on(table.userId),
+    index('pantry_items_household_idx').on(table.householdId),
     index('pantry_items_expiry_idx').on(table.userId, table.expirationDate),
     index('pantry_items_category_idx').on(table.userId, table.category),
   ],
@@ -63,6 +99,7 @@ export const recipes = pgTable(
     userId: integer('user_id')
       .references(() => users.id, { onDelete: 'cascade' })
       .notNull(),
+    householdId: integer('household_id').references(() => households.id, { onDelete: 'set null' }),
     title: text('title').notNull(),
     cuisine: text('cuisine').notNull(),
     description: text('description').notNull(),
@@ -78,7 +115,10 @@ export const recipes = pgTable(
     imageUrl: text('image_url'),
     createdAt: timestamp('created_at').defaultNow().notNull(),
   },
-  (table) => [index('recipes_user_idx').on(table.userId)],
+  (table) => [
+    index('recipes_user_idx').on(table.userId),
+    index('recipes_household_idx').on(table.householdId),
+  ],
 );
 
 export const recipeIngredients = pgTable(
@@ -105,6 +145,7 @@ export const consumptionRecords = pgTable(
     userId: integer('user_id')
       .references(() => users.id, { onDelete: 'cascade' })
       .notNull(),
+    householdId: integer('household_id').references(() => households.id, { onDelete: 'set null' }),
     pantryItemId: integer('pantry_item_id').references(() => pantryItems.id, { onDelete: 'set null' }),
     itemName: text('item_name').notNull(),
     category: text('category').notNull(),
@@ -120,6 +161,7 @@ export const consumptionRecords = pgTable(
   },
   (table) => [
     index('consumption_user_date_idx').on(table.userId, table.recordDate),
+    index('consumption_household_date_idx').on(table.householdId, table.recordDate),
     index('consumption_user_type_idx').on(table.userId, table.recordType),
   ],
 );
@@ -131,12 +173,16 @@ export const shoppingLists = pgTable(
     userId: integer('user_id')
       .references(() => users.id, { onDelete: 'cascade' })
       .notNull(),
+    householdId: integer('household_id').references(() => households.id, { onDelete: 'set null' }),
     name: text('name').notNull().default('Weekly Household List'),
     status: text('status').notNull().default('active'), // 'active' | 'completed'
     createdAt: timestamp('created_at').defaultNow().notNull(),
     updatedAt: timestamp('updated_at').defaultNow().notNull(),
   },
-  (table) => [index('shopping_lists_user_idx').on(table.userId)],
+  (table) => [
+    index('shopping_lists_user_idx').on(table.userId),
+    index('shopping_lists_household_idx').on(table.householdId),
+  ],
 );
 
 export const shoppingListItems = pgTable(
@@ -149,6 +195,7 @@ export const shoppingListItems = pgTable(
     userId: integer('user_id')
       .references(() => users.id, { onDelete: 'cascade' })
       .notNull(),
+    householdId: integer('household_id').references(() => households.id, { onDelete: 'set null' }),
     itemName: text('item_name').notNull(),
     category: text('category').notNull().default('Other'),
     quantity: numeric('quantity', { precision: 10, scale: 2 }).notNull().default('1.00'),
@@ -160,7 +207,10 @@ export const shoppingListItems = pgTable(
     reason: text('reason'),
     createdAt: timestamp('created_at').defaultNow().notNull(),
   },
-  (table) => [index('shopping_list_items_list_idx').on(table.shoppingListId)],
+  (table) => [
+    index('shopping_list_items_list_idx').on(table.shoppingListId),
+    index('shopping_list_items_household_idx').on(table.householdId),
+  ],
 );
 
 export const notifications = pgTable(
@@ -209,6 +259,22 @@ export const userAchievements = pgTable(
     unlockedAt: timestamp('unlocked_at').defaultNow().notNull(),
   },
   (table) => [uniqueIndex('user_achievements_unique').on(table.userId, table.achievementId)],
+);
+
+export const pushSubscriptions = pgTable(
+  'push_subscriptions',
+  {
+    id: serial('id').primaryKey(),
+    userId: integer('user_id')
+      .references(() => users.id, { onDelete: 'cascade' })
+      .notNull(),
+    endpoint: text('endpoint').notNull().unique(),
+    p256dh: text('p256dh').notNull(),
+    auth: text('auth').notNull(),
+    userAgent: text('user_agent'),
+    createdAt: timestamp('created_at').defaultNow().notNull(),
+  },
+  (table) => [index('push_subscriptions_user_idx').on(table.userId)],
 );
 
 // Relations

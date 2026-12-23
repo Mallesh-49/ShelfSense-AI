@@ -15,30 +15,104 @@ function getGeminiClient(): GoogleGenAI | null {
   });
 }
 
+function parseJsonSafely(raw: string): unknown {
+  const trimmed = raw.trim();
+  const unfenced = trimmed
+    .replace(/^```(?:json)?\s*/i, '')
+    .replace(/\s*```$/i, '')
+    .trim();
+  try {
+    return JSON.parse(unfenced);
+  } catch {
+    const start = unfenced.indexOf('{');
+    const end = unfenced.lastIndexOf('}');
+    if (start !== -1 && end > start) {
+      return JSON.parse(unfenced.slice(start, end + 1));
+    }
+    throw new Error('AI response did not contain valid JSON.');
+  }
+}
+
+const stringFromAny = z
+  .union([z.string(), z.number(), z.boolean(), z.null(), z.undefined()])
+  .transform((v) => (v === null || v === undefined ? '' : String(v).trim()));
+
+const optionalStringFromAny = (fallback: string | null) =>
+  stringFromAny
+    .optional()
+    .transform((v) => {
+      const s = v ?? '';
+      return s.length > 0 ? s : fallback;
+    });
+
+const clampedInt = (fallback: number, min: number, max: number) =>
+  z
+    .union([z.number(), z.string(), z.null(), z.undefined()])
+    .optional()
+    .transform((v) => {
+      const n = typeof v === 'number' ? v : Number(String(v ?? '').replace(/[^\d.-]/g, ''));
+      if (!Number.isFinite(n)) return fallback;
+      return Math.min(max, Math.max(min, Math.round(n)));
+    });
+
+const nonNegativeNumber = (fallback = 0) =>
+  z
+    .union([z.number(), z.string(), z.null(), z.undefined()])
+    .optional()
+    .transform((v) => {
+      const n = typeof v === 'number' ? v : Number(String(v ?? '').replace(/[^\d.-]/g, ''));
+      if (!Number.isFinite(n) || n < 0) return fallback;
+      return Math.round(n * 100) / 100;
+    });
+
+const booleanFromAny = z
+  .union([z.boolean(), z.string(), z.number(), z.null(), z.undefined()])
+  .optional()
+  .transform((v) => {
+    if (typeof v === 'boolean') return v;
+    if (typeof v === 'number') return v !== 0;
+    const s = String(v ?? '').trim().toLowerCase();
+    return s === 'true' || s === 'yes' || s === '1';
+  });
+
 const aiRecipeSchema = z.object({
-  recipes: z.array(
-    z.object({
-      title: z.string().min(2),
-      cuisine: z.string().min(2),
-      description: z.string().min(5),
-      prepTimeMinutes: z.number().int().min(5).max(180),
-      servings: z.number().int().min(1).max(12),
-      estimatedCostInr: z.number().min(0),
-      dietaryType: z.string().min(2),
-      expiringIngredientsUsed: z.array(z.string()),
-      expiringBenefitSummary: z.string(),
-      ingredients: z.array(
-        z.object({
-          name: z.string(),
-          quantity: z.string(),
-          unit: z.string(),
-          isAvailable: z.boolean(),
-          substitute: z.string().nullable().optional(),
-        }),
-      ),
-      instructions: z.array(z.string().min(3)).min(2),
-    }),
-  ).min(1),
+  recipes: z
+    .array(
+      z.object({
+        title: stringFromAny.pipe(z.string().min(1)),
+        cuisine: optionalStringFromAny('Indian').transform((v) => v ?? 'Indian'),
+        description: optionalStringFromAny('Home-style Indian dish tailored to your pantry.').transform(
+          (v) => v ?? 'Home-style Indian dish tailored to your pantry.',
+        ),
+        prepTimeMinutes: clampedInt(25, 1, 360),
+        servings: clampedInt(2, 1, 20),
+        estimatedCostInr: nonNegativeNumber(80),
+        dietaryType: optionalStringFromAny('Vegetarian').transform((v) => v ?? 'Vegetarian'),
+        expiringIngredientsUsed: z
+          .array(stringFromAny)
+          .nullish()
+          .transform((arr) => (arr ?? []).filter(Boolean)),
+        expiringBenefitSummary: optionalStringFromAny(
+          'Makes practical use of items currently in your pantry.',
+        ).transform((v) => v ?? 'Makes practical use of items currently in your pantry.'),
+        ingredients: z
+          .array(
+            z.object({
+              name: stringFromAny.pipe(z.string().min(1)),
+              quantity: optionalStringFromAny('1').transform((v) => v ?? '1'),
+              unit: optionalStringFromAny('as needed').transform((v) => v ?? 'as needed'),
+              isAvailable: booleanFromAny,
+              substitute: optionalStringFromAny(null),
+            }),
+          )
+          .default([]),
+        instructions: z
+          .array(stringFromAny)
+          .transform((arr) => arr.filter((s) => s.length > 0))
+          .pipe(z.array(z.string()).min(1)),
+      }),
+    )
+    .min(1),
 });
 
 export interface GenerateRecipesInput {
@@ -182,7 +256,7 @@ Rules:
     if (!raw) {
       throw new Error('Empty AI response.');
     }
-    const parsed = aiRecipeSchema.parse(JSON.parse(raw));
+    const parsed = aiRecipeSchema.parse(parseJsonSafely(raw));
 
     return {
       source: 'ai' as const,
@@ -203,7 +277,14 @@ Rules:
       })),
     };
   } catch (error) {
-    console.error('Gemini recipe generation failed, using fallback engine:', error);
+    if (error instanceof z.ZodError) {
+      console.error(
+        'Gemini recipe generation failed validation, using fallback engine:',
+        error.issues.map((i) => `${i.path.join('.')}: ${i.message}`).join('; '),
+      );
+    } else {
+      console.error('Gemini recipe generation failed, using fallback engine:', error);
+    }
     return {
       source: 'rule_based' as const,
       notice: 'AI service was temporarily unavailable, so recommendations were generated with the rule-based Indian recipe engine.',
@@ -323,7 +404,7 @@ export async function parseNaturalLanguageGroceries(text: string) {
 
   const raw = interaction.output_text?.trim();
   if (!raw) throw new Error('Could not parse groceries from AI output.');
-  const validated = parsedGrocerySchema.parse(JSON.parse(raw));
+  const validated = parsedGrocerySchema.parse(parseJsonSafely(raw));
   return {
     source: 'ai' as const,
     items: validated.items.map((item) => ({
@@ -415,7 +496,7 @@ Suggest 5 practical Indian grocery items to buy this week with estimated INR pri
 
   const raw = interaction.output_text?.trim();
   if (!raw) throw new Error('Empty shopping suggestion output.');
-  const validated = shoppingSuggestionSchema.parse(JSON.parse(raw));
+  const validated = shoppingSuggestionSchema.parse(parseJsonSafely(raw));
   return {
     source: 'ai' as const,
     suggestions: validated.suggestions.filter(
@@ -553,7 +634,7 @@ export async function scanGroceryReceipt(
     throw new Error('No receipt details could be extracted. Try uploading a clearer, well-lit photo.');
   }
 
-  const validated = visionGrocerySchema.parse(JSON.parse(raw));
+  const validated = visionGrocerySchema.parse(parseJsonSafely(raw));
   return {
     storeName: validated.storeName?.trim() || null,
     items: formatVisionItems(validated),
@@ -597,7 +678,7 @@ export async function recognizeGroceriesFromImage(
     throw new Error('Could not recognize any groceries from this image.');
   }
 
-  const validated = visionGrocerySchema.parse(JSON.parse(raw));
+  const validated = visionGrocerySchema.parse(parseJsonSafely(raw));
   return {
     items: formatVisionItems(validated),
   };
@@ -662,7 +743,7 @@ export async function readBarcodeFromImage(
   if (!raw) {
     return { barcode: null, productName: null };
   }
-  const parsed = barcodeVisionSchema.safeParse(JSON.parse(raw));
+  const parsed = barcodeVisionSchema.safeParse(parseJsonSafely(raw));
   if (!parsed.success) {
     return { barcode: null, productName: null };
   }

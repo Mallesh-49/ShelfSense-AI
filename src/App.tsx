@@ -8,7 +8,9 @@ import { RecipeStudioPage } from './pages/RecipeStudioPage.tsx';
 import { ShoppingListPage } from './pages/ShoppingListPage.tsx';
 import { WasteTrackerPage } from './pages/WasteTrackerPage.tsx';
 import { AnalyticsPage } from './pages/AnalyticsPage.tsx';
+import { BudgetPage } from './pages/BudgetPage.tsx';
 import { SettingsPage } from './pages/SettingsPage.tsx';
+import { HouseholdPage } from './pages/HouseholdPage.tsx';
 
 function AppRoutes() {
   const { user, loading } = useAuth();
@@ -43,6 +45,8 @@ function AppRoutes() {
         <Route path="/shopping-list" element={<ShoppingListPage />} />
         <Route path="/waste-tracker" element={<WasteTrackerPage />} />
         <Route path="/analytics" element={<AnalyticsPage />} />
+        <Route path="/budget" element={<BudgetPage />} />
+        <Route path="/household" element={<HouseholdPage />} />
         <Route path="/settings" element={<SettingsPage />} />
         <Route path="*" element={<Navigate to="/dashboard" replace />} />
       </Routes>

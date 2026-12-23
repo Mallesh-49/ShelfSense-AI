@@ -1,7 +1,8 @@
 import { useEffect, useState } from 'react';
 import { Link } from 'react-router-dom';
-import { AlertTriangle, ArrowRight, ChefHat, Plus } from 'lucide-react';
+import { AlertTriangle, ArrowRight, ChefHat, Heart, Plus } from 'lucide-react';
 import { authFetch } from '../lib/firebase.ts';
+import { useHouseholdSync } from '../hooks/useHouseholdSync.ts';
 import { formatInr, getStatusLabel, getStatusTextClass } from '../lib/formatters.ts';
 import type { PantryItemDTO } from '../shared/constants.ts';
 import { ResilientImage } from '../components/ResilientImage.tsx';
@@ -39,12 +40,17 @@ export function DashboardPage() {
   const [data, setData] = useState<DashboardData | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const [syncTick, setSyncTick] = useState(0);
+
+  useHouseholdSync(['pantry', 'waste', 'household'], () => {
+    setSyncTick((t) => t + 1);
+  });
 
   useEffect(() => {
     let active = true;
     const load = async () => {
       try {
-        setLoading(true);
+        if (syncTick === 0) setLoading(true);
         const res = await authFetch('/api/analytics/dashboard');
         if (!res.ok) {
           const body = await res.json().catch(() => ({}));
@@ -67,7 +73,7 @@ export function DashboardPage() {
     return () => {
       active = false;
     };
-  }, []);
+  }, [syncTick]);
 
   if (loading) {
     return (
@@ -111,6 +117,17 @@ export function DashboardPage() {
 
   return (
     <div className="space-y-8">
+      {/* Top Attribution */}
+      <div className="flex justify-end">
+        <p className="inline-flex items-center gap-1.5 rounded-lg border border-amber-200 bg-gradient-to-r from-amber-50 via-rose-50 to-emerald-50 px-3.5 py-1.5 text-xs font-semibold tracking-tight text-slate-800 shadow-xs">
+          <Heart className="h-3.5 w-3.5 fill-rose-500 text-rose-500" aria-hidden="true" />
+          <span>
+            This was made with <span className="text-rose-600">love</span> by{' '}
+            <span className="font-bold text-emerald-700">Mallesh..</span>
+          </span>
+        </p>
+      </div>
+
       {/* Header Row */}
       <div className="flex flex-col justify-between gap-4 sm:flex-row sm:items-end">
         <div>

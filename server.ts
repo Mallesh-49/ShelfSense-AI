@@ -14,8 +14,31 @@ import {
   shoppingLists,
   users,
 } from './src/db/schema.ts';
+import http from 'node:http';
+import { adminAuth } from './src/lib/firebase-admin.ts';
 import { requireAuth, type AuthRequest } from './src/middleware/auth.ts';
 import { getOrCreateUser } from './src/server/services/userService.ts';
+import {
+  acceptInviteById,
+  createHouseholdInvite,
+  ensureUserHousehold,
+  getHouseholdDetails,
+  getMemberNameMap,
+  joinHouseholdByCode,
+  leaveHousehold,
+  listMyPendingInvites,
+  regenerateInviteCode,
+  removeHouseholdMember,
+  renameHousehold,
+  revokeHouseholdInvite,
+} from './src/server/services/householdService.ts';
+import { broadcastHouseholdSync, initHouseholdWebSocket } from './src/server/services/realtimeService.ts';
+import {
+  formatBudgetCsv,
+  getBudgetInsights,
+  isValidMonthKey,
+} from './src/server/services/budgetService.ts';
+import { generateBudgetPdfBuffer } from './src/server/services/budgetPdfService.ts';
 import {
   addDaysIso,
   convertToKgEquivalent,
@@ -33,13 +56,20 @@ import {
 } from './src/server/services/notificationService.ts';
 import {
   EMAIL_URGENT_DAYS,
-  checkAndSendUrgentEmailForItem,
+  checkAndSendUrgentEmailForHouseholdItem,
   getSchedulerStatus,
   getUserExpiringDigestItems,
   runExpirationCheckForUser,
   startExpirationScheduler,
 } from './src/server/services/alertScheduler.ts';
 import { sendExpirationDigestEmail } from './src/server/services/emailService.ts';
+import {
+  getUserPushSubscriptionCount,
+  getVapidPublicKey,
+  removePushSubscription,
+  savePushSubscription,
+  sendPushToUser,
+} from './src/server/services/pushService.ts';
 import { evaluateAndGetAchievements } from './src/server/services/gamificationService.ts';
 import {
   ALLOWED_IMAGE_MIME_TYPES,
@@ -71,17 +101,26 @@ app.use('/api/ai/recognize-image', express.json({ limit: '8mb' }));
 app.use('/api/ai/read-barcode', express.json({ limit: '8mb' }));
 app.use(express.json({ limit: '1mb' }));
 
-// Helper to hydrate authenticated user row
-async function resolveDbUser(req: AuthRequest) {
+// Helper to hydrate authenticated user row + guaranteed personal/shared household
+async function resolveDbUserWithHousehold(req: AuthRequest) {
   const decoded = req.user!;
-  return getOrCreateUser(
+  const rawUser = await getOrCreateUser(
     decoded.uid,
     decoded.email ?? '',
     decoded.name ?? undefined,
   );
+  return ensureUserHousehold(rawUser);
 }
 
-function serializePantryItem(row: typeof pantryItems.$inferSelect) {
+async function resolveDbUser(req: AuthRequest) {
+  const { user } = await resolveDbUserWithHousehold(req);
+  return user;
+}
+
+function serializePantryItem(
+  row: typeof pantryItems.$inferSelect,
+  memberNames?: Map<number, string>,
+) {
   const daysRemaining = getDaysRemaining(row.expirationDate);
   const status = getExpirationStatus(daysRemaining);
   return {
@@ -99,6 +138,7 @@ function serializePantryItem(row: typeof pantryItems.$inferSelect) {
     status,
     createdAt: row.createdAt.toISOString(),
     updatedAt: row.updatedAt.toISOString(),
+    addedByName: memberNames?.get(row.userId) ?? null,
   };
 }
 
@@ -182,7 +222,7 @@ app.get('/api/health', (_req, res) => {
 // --- Auth & Profile ---
 app.get('/api/auth/me', requireAuth, async (req: AuthRequest, res) => {
   try {
-    const user = await resolveDbUser(req);
+    const { user, household } = await resolveDbUserWithHousehold(req);
     res.json({
       profile: {
         id: user.id,
@@ -197,6 +237,9 @@ app.get('/api/auth/me', requireAuth, async (req: AuthRequest, res) => {
         monthlyWasteGoalKg: safeNumber(user.monthlyWasteGoalKg),
         emailNotifications: user.emailNotifications,
         expiryAlertDays: user.expiryAlertDays,
+        householdId: household.id,
+        householdRole: user.householdRole === 'OWNER' ? 'OWNER' : 'MEMBER',
+        householdName: household.name,
       },
     });
   } catch (error) {
@@ -207,7 +250,7 @@ app.get('/api/auth/me', requireAuth, async (req: AuthRequest, res) => {
 
 app.put('/api/auth/profile', requireAuth, async (req: AuthRequest, res) => {
   try {
-    const user = await resolveDbUser(req);
+    const { user, household } = await resolveDbUserWithHousehold(req);
     const parsed = profileUpdateSchema.safeParse(req.body);
     if (!parsed.success) {
       sendError(res, 400, 'Invalid profile settings.');
@@ -232,7 +275,7 @@ app.put('/api/auth/profile', requireAuth, async (req: AuthRequest, res) => {
       .returning();
 
     if (d.expiryAlertDays !== undefined) {
-      await syncExpirationNotifications(user.id, d.expiryAlertDays);
+      await syncExpirationNotifications(user.id, d.expiryAlertDays, household.id);
     }
 
     res.json({
@@ -249,11 +292,183 @@ app.put('/api/auth/profile', requireAuth, async (req: AuthRequest, res) => {
         monthlyWasteGoalKg: safeNumber(updated.monthlyWasteGoalKg),
         emailNotifications: updated.emailNotifications,
         expiryAlertDays: updated.expiryAlertDays,
+        householdId: household.id,
+        householdRole: updated.householdRole === 'OWNER' ? 'OWNER' : 'MEMBER',
+        householdName: household.name,
       },
     });
   } catch (error) {
     console.error('Error updating profile:', error);
     sendError(res, 500, 'Could not save profile preferences.');
+  }
+});
+
+// --- Shared Household Management ---
+function handleHouseholdError(res: Response, error: unknown, fallback: string) {
+  const errObj = error as { statusCode?: number; message?: string } | null;
+  const status = typeof errObj?.statusCode === 'number' ? errObj.statusCode : 500;
+  sendError(res, status, status < 500 ? errObj?.message || fallback : fallback);
+}
+
+app.get('/api/household', requireAuth, async (req: AuthRequest, res) => {
+  try {
+    const user = await resolveDbUser(req);
+    const household = await getHouseholdDetails(user);
+    const myPendingInvites = await listMyPendingInvites(user);
+    res.json({ household, myPendingInvites });
+  } catch (error) {
+    console.error('Error loading household:', error);
+    handleHouseholdError(res, error, 'Could not load household details.');
+  }
+});
+
+app.get('/api/household/my-invites', requireAuth, async (req: AuthRequest, res) => {
+  try {
+    const user = await resolveDbUser(req);
+    const invites = await listMyPendingInvites(user);
+    res.json({ invites });
+  } catch (error) {
+    console.error('Error loading pending invites:', error);
+    sendError(res, 500, 'Could not load pending invites.');
+  }
+});
+
+app.put('/api/household', requireAuth, async (req: AuthRequest, res) => {
+  try {
+    const user = await resolveDbUser(req);
+    const parsed = z.object({ name: z.string().trim().min(2).max(60) }).safeParse(req.body);
+    if (!parsed.success) {
+      sendError(res, 400, 'Household name must be between 2 and 60 characters.');
+      return;
+    }
+    const updated = await renameHousehold(user, parsed.data.name);
+    broadcastHouseholdSync(updated.id, 'household');
+    const household = await getHouseholdDetails(user);
+    res.json({ household });
+  } catch (error) {
+    console.error('Error renaming household:', error);
+    handleHouseholdError(res, error, 'Could not rename household.');
+  }
+});
+
+app.post('/api/household/regenerate-code', requireAuth, async (req: AuthRequest, res) => {
+  try {
+    const user = await resolveDbUser(req);
+    const updated = await regenerateInviteCode(user);
+    broadcastHouseholdSync(updated.id, 'household');
+    res.json({ inviteCode: updated.inviteCode });
+  } catch (error) {
+    console.error('Error regenerating invite code:', error);
+    handleHouseholdError(res, error, 'Could not regenerate invite code.');
+  }
+});
+
+app.post('/api/household/invites', requireAuth, async (req: AuthRequest, res) => {
+  try {
+    const user = await resolveDbUser(req);
+    const parsed = z.object({ email: z.string().trim().email('Please enter a valid email address.') }).safeParse(req.body);
+    if (!parsed.success) {
+      sendError(res, 400, parsed.error.issues[0]?.message || 'Invalid email address.');
+      return;
+    }
+    const result = await createHouseholdInvite(user, parsed.data.email);
+    broadcastHouseholdSync(user.householdId, 'household');
+    res.status(201).json(result);
+  } catch (error) {
+    console.error('Error creating household invite:', error);
+    handleHouseholdError(res, error, 'Could not send household invite.');
+  }
+});
+
+app.delete('/api/household/invites/:id', requireAuth, async (req: AuthRequest, res) => {
+  try {
+    const user = await resolveDbUser(req);
+    const inviteId = Number(req.params['id']);
+    if (!Number.isInteger(inviteId) || inviteId <= 0) {
+      sendError(res, 400, 'Invalid invite ID.');
+      return;
+    }
+    await revokeHouseholdInvite(user, inviteId);
+    broadcastHouseholdSync(user.householdId, 'household');
+    res.json({ revoked: true });
+  } catch (error) {
+    console.error('Error revoking household invite:', error);
+    handleHouseholdError(res, error, 'Could not revoke invite.');
+  }
+});
+
+app.post('/api/household/invites/:id/accept', requireAuth, async (req: AuthRequest, res) => {
+  try {
+    const user = await resolveDbUser(req);
+    const inviteId = Number(req.params['id']);
+    if (!Number.isInteger(inviteId) || inviteId <= 0) {
+      sendError(res, 400, 'Invalid invite ID.');
+      return;
+    }
+    const moveItems = req.body?.moveItems !== false;
+    const result = await acceptInviteById(user, inviteId, moveItems);
+    broadcastHouseholdSync(result.oldHouseholdId, 'household');
+    broadcastHouseholdSync(result.newHouseholdId, 'household');
+    broadcastHouseholdSync(result.newHouseholdId, 'pantry');
+    broadcastHouseholdSync(result.newHouseholdId, 'shopping');
+    res.json(result);
+  } catch (error) {
+    console.error('Error accepting household invite:', error);
+    handleHouseholdError(res, error, 'Could not accept household invite.');
+  }
+});
+
+app.post('/api/household/join', requireAuth, async (req: AuthRequest, res) => {
+  try {
+    const user = await resolveDbUser(req);
+    const parsed = z
+      .object({
+        inviteCode: z.string().trim().min(6).max(16),
+        moveItems: z.boolean().optional().default(true),
+      })
+      .safeParse(req.body);
+    if (!parsed.success) {
+      sendError(res, 400, 'Please enter a valid household invite code.');
+      return;
+    }
+    const result = await joinHouseholdByCode(user, parsed.data.inviteCode, parsed.data.moveItems);
+    broadcastHouseholdSync(result.oldHouseholdId, 'household');
+    broadcastHouseholdSync(result.newHouseholdId, 'household');
+    broadcastHouseholdSync(result.newHouseholdId, 'pantry');
+    broadcastHouseholdSync(result.newHouseholdId, 'shopping');
+    res.json(result);
+  } catch (error) {
+    console.error('Error joining household:', error);
+    handleHouseholdError(res, error, 'Could not join household.');
+  }
+});
+
+app.delete('/api/household/members/:memberId', requireAuth, async (req: AuthRequest, res) => {
+  try {
+    const user = await resolveDbUser(req);
+    const memberId = Number(req.params['memberId']);
+    if (!Number.isInteger(memberId) || memberId <= 0) {
+      sendError(res, 400, 'Invalid member ID.');
+      return;
+    }
+    const result = await removeHouseholdMember(user, memberId);
+    broadcastHouseholdSync(result.householdId, 'household');
+    res.json({ removed: true });
+  } catch (error) {
+    console.error('Error removing household member:', error);
+    handleHouseholdError(res, error, 'Could not remove member.');
+  }
+});
+
+app.post('/api/household/leave', requireAuth, async (req: AuthRequest, res) => {
+  try {
+    const user = await resolveDbUser(req);
+    const result = await leaveHousehold(user);
+    broadcastHouseholdSync(result.oldHouseholdId, 'household');
+    res.json(result);
+  } catch (error) {
+    console.error('Error leaving household:', error);
+    handleHouseholdError(res, error, 'Could not leave household.');
   }
 });
 
@@ -266,13 +481,16 @@ app.get('/api/items', requireAuth, async (req: AuthRequest, res) => {
     const statusFilter = typeof req.query['status'] === 'string' ? req.query['status'] : '';
     const sortBy = typeof req.query['sortBy'] === 'string' ? req.query['sortBy'] : 'expirationDate';
 
-    const rows = await db
-      .select()
-      .from(pantryItems)
-      .where(eq(pantryItems.userId, user.id))
-      .orderBy(pantryItems.expirationDate);
+    const [rows, memberNames] = await Promise.all([
+      db
+        .select()
+        .from(pantryItems)
+        .where(eq(pantryItems.householdId, user.householdId!))
+        .orderBy(pantryItems.expirationDate),
+      getMemberNameMap(user.householdId!),
+    ]);
 
-    let items = rows.map(serializePantryItem);
+    let items = rows.map((r) => serializePantryItem(r, memberNames));
     if (search) {
       items = items.filter(
         (i) =>
@@ -306,9 +524,12 @@ app.get('/api/items', requireAuth, async (req: AuthRequest, res) => {
 app.get('/api/items/expiring', requireAuth, async (req: AuthRequest, res) => {
   try {
     const user = await resolveDbUser(req);
-    const rows = await db.select().from(pantryItems).where(eq(pantryItems.userId, user.id));
+    const [rows, memberNames] = await Promise.all([
+      db.select().from(pantryItems).where(eq(pantryItems.householdId, user.householdId!)),
+      getMemberNameMap(user.householdId!),
+    ]);
     const items = rows
-      .map(serializePantryItem)
+      .map((r) => serializePantryItem(r, memberNames))
       .filter((i) => i.status === 'expiring_soon' || i.status === 'urgent')
       .sort((a, b) => a.daysRemaining - b.daysRemaining);
     res.json({ items });
@@ -321,9 +542,12 @@ app.get('/api/items/expiring', requireAuth, async (req: AuthRequest, res) => {
 app.get('/api/items/expired', requireAuth, async (req: AuthRequest, res) => {
   try {
     const user = await resolveDbUser(req);
-    const rows = await db.select().from(pantryItems).where(eq(pantryItems.userId, user.id));
+    const [rows, memberNames] = await Promise.all([
+      db.select().from(pantryItems).where(eq(pantryItems.householdId, user.householdId!)),
+      getMemberNameMap(user.householdId!),
+    ]);
     const items = rows
-      .map(serializePantryItem)
+      .map((r) => serializePantryItem(r, memberNames))
       .filter((i) => i.status === 'expired')
       .sort((a, b) => a.daysRemaining - b.daysRemaining);
     res.json({ items });
@@ -344,13 +568,14 @@ app.get('/api/items/:id', requireAuth, async (req: AuthRequest, res) => {
     const [row] = await db
       .select()
       .from(pantryItems)
-      .where(and(eq(pantryItems.id, id), eq(pantryItems.userId, user.id)))
+      .where(and(eq(pantryItems.id, id), eq(pantryItems.householdId, user.householdId!)))
       .limit(1);
     if (!row) {
       sendError(res, 404, 'Pantry item not found.');
       return;
     }
-    res.json({ item: serializePantryItem(row) });
+    const memberNames = await getMemberNameMap(user.householdId!);
+    res.json({ item: serializePantryItem(row, memberNames) });
   } catch (error) {
     console.error('Error loading pantry item:', error);
     sendError(res, 500, 'Could not load pantry item.');
@@ -371,6 +596,7 @@ app.post('/api/items', requireAuth, async (req: AuthRequest, res) => {
       .insert(pantryItems)
       .values({
         userId: user.id,
+        householdId: user.householdId!,
         name: d.name,
         category: d.category,
         quantity: d.quantity.toFixed(2),
@@ -383,16 +609,18 @@ app.post('/api/items', requireAuth, async (req: AuthRequest, res) => {
       })
       .returning();
 
-    // Non-fatal single-item alert check & <= 2-day email trigger
-    let emailAlert: Awaited<ReturnType<typeof checkAndSendUrgentEmailForItem>> | undefined;
+    // Non-fatal single-item alert check & <= 2-day email trigger across household members
+    let emailAlert: Awaited<ReturnType<typeof checkAndSendUrgentEmailForHouseholdItem>> | undefined;
     try {
       await syncExpirationNotificationForItem(user.id, created, user.expiryAlertDays);
-      emailAlert = await checkAndSendUrgentEmailForItem(user.id, created);
+      emailAlert = await checkAndSendUrgentEmailForHouseholdItem(user.id, user.householdId, created);
     } catch (notifError) {
       console.warn('Non-fatal notification sync failed after adding item:', notifError);
     }
 
-    res.status(201).json({ item: serializePantryItem(created), emailAlert });
+    broadcastHouseholdSync(user.householdId, 'pantry');
+    const memberNames = await getMemberNameMap(user.householdId!);
+    res.status(201).json({ item: serializePantryItem(created, memberNames), emailAlert });
   } catch (error) {
     console.error('Error creating pantry item:', error);
     const mapped = mapDbWriteError(error, 'Could not add pantry item.');
@@ -429,7 +657,7 @@ app.put('/api/items/:id', requireAuth, async (req: AuthRequest, res) => {
         notes: d.notes ?? null,
         updatedAt: new Date(),
       })
-      .where(and(eq(pantryItems.id, id), eq(pantryItems.userId, user.id)))
+      .where(and(eq(pantryItems.id, id), eq(pantryItems.householdId, user.householdId!)))
       .returning();
 
     if (!updated) {
@@ -437,15 +665,17 @@ app.put('/api/items/:id', requireAuth, async (req: AuthRequest, res) => {
       return;
     }
 
-    let emailAlert: Awaited<ReturnType<typeof checkAndSendUrgentEmailForItem>> | undefined;
+    let emailAlert: Awaited<ReturnType<typeof checkAndSendUrgentEmailForHouseholdItem>> | undefined;
     try {
       await syncExpirationNotificationForItem(user.id, updated, user.expiryAlertDays);
-      emailAlert = await checkAndSendUrgentEmailForItem(user.id, updated);
+      emailAlert = await checkAndSendUrgentEmailForHouseholdItem(user.id, user.householdId, updated);
     } catch (notifError) {
       console.warn('Non-fatal notification sync failed after updating item:', notifError);
     }
 
-    res.json({ item: serializePantryItem(updated), emailAlert });
+    broadcastHouseholdSync(user.householdId, 'pantry');
+    const memberNames = await getMemberNameMap(user.householdId!);
+    res.json({ item: serializePantryItem(updated, memberNames), emailAlert });
   } catch (error) {
     console.error('Error updating pantry item:', error);
     const mapped = mapDbWriteError(error, 'Could not update pantry item.');
@@ -463,13 +693,14 @@ app.delete('/api/items/:id', requireAuth, async (req: AuthRequest, res) => {
     }
     const [deleted] = await db
       .delete(pantryItems)
-      .where(and(eq(pantryItems.id, id), eq(pantryItems.userId, user.id)))
+      .where(and(eq(pantryItems.id, id), eq(pantryItems.householdId, user.householdId!)))
       .returning();
 
     if (!deleted) {
       sendError(res, 404, 'Pantry item not found.');
       return;
     }
+    broadcastHouseholdSync(user.householdId, 'pantry');
     res.json({ deleted: true, id });
   } catch (error) {
     console.error('Error deleting pantry item:', error);
@@ -616,7 +847,7 @@ app.get('/api/consumption', requireAuth, async (req: AuthRequest, res) => {
     const rows = await db
       .select()
       .from(consumptionRecords)
-      .where(eq(consumptionRecords.userId, user.id))
+      .where(eq(consumptionRecords.householdId, user.householdId!))
       .orderBy(desc(consumptionRecords.recordDate), desc(consumptionRecords.id))
       .limit(100);
 
@@ -662,7 +893,7 @@ app.post('/api/consumption', requireAuth, async (req: AuthRequest, res) => {
       const [item] = await db
         .select()
         .from(pantryItems)
-        .where(and(eq(pantryItems.id, d.pantryItemId), eq(pantryItems.userId, user.id)))
+        .where(and(eq(pantryItems.id, d.pantryItemId), eq(pantryItems.householdId, user.householdId!)))
         .limit(1);
 
       if (item) {
@@ -675,7 +906,7 @@ app.post('/api/consumption', requireAuth, async (req: AuthRequest, res) => {
         if (d.deductFromPantry) {
           const remaining = currentQty - d.quantity;
           if (remaining <= 0.01) {
-            await db.delete(pantryItems).where(and(eq(pantryItems.id, item.id), eq(pantryItems.userId, user.id)));
+            await db.delete(pantryItems).where(and(eq(pantryItems.id, item.id), eq(pantryItems.householdId, user.householdId!)));
             linkedPantryItemId = null;
           } else {
             const newPrice = currentQty > 0 ? (totalPrice * remaining) / currentQty : 0;
@@ -686,7 +917,7 @@ app.post('/api/consumption', requireAuth, async (req: AuthRequest, res) => {
                 purchasePriceInr: newPrice.toFixed(2),
                 updatedAt: new Date(),
               })
-              .where(and(eq(pantryItems.id, item.id), eq(pantryItems.userId, user.id)));
+              .where(and(eq(pantryItems.id, item.id), eq(pantryItems.householdId, user.householdId!)));
           }
         }
       }
@@ -698,6 +929,7 @@ app.post('/api/consumption', requireAuth, async (req: AuthRequest, res) => {
       .insert(consumptionRecords)
       .values({
         userId: user.id,
+        householdId: user.householdId!,
         pantryItemId: linkedPantryItemId,
         itemName: d.itemName,
         category: d.category,
@@ -711,6 +943,9 @@ app.post('/api/consumption', requireAuth, async (req: AuthRequest, res) => {
         notes: d.notes ?? null,
       })
       .returning();
+
+    broadcastHouseholdSync(user.householdId, 'waste');
+    broadcastHouseholdSync(user.householdId, 'pantry');
 
     res.status(201).json({
       record: {
@@ -733,7 +968,7 @@ app.get('/api/consumption/summary', requireAuth, async (req: AuthRequest, res) =
     const rows = await db
       .select()
       .from(consumptionRecords)
-      .where(eq(consumptionRecords.userId, user.id));
+      .where(eq(consumptionRecords.householdId, user.householdId!));
 
     const currentMonth = getTodayIso().slice(0, 7);
     const monthRows = rows.filter((r) => r.recordDate.startsWith(currentMonth));
@@ -775,11 +1010,11 @@ app.get('/api/consumption/summary', requireAuth, async (req: AuthRequest, res) =
 });
 
 // --- Recipes & AI Recipe Studio ---
-async function hydrateRecipes(userId: number) {
+async function hydrateRecipes(householdId: number) {
   const recipeRows = await db
     .select()
     .from(recipes)
-    .where(eq(recipes.userId, userId))
+    .where(eq(recipes.householdId, householdId))
     .orderBy(desc(recipes.createdAt));
 
   if (recipeRows.length === 0) return [];
@@ -828,8 +1063,8 @@ app.get('/api/recipes/suggest', requireAuth, async (req: AuthRequest, res) => {
   try {
     const user = await resolveDbUser(req);
     const [saved, itemRows] = await Promise.all([
-      hydrateRecipes(user.id),
-      db.select().from(pantryItems).where(eq(pantryItems.userId, user.id)),
+      hydrateRecipes(user.householdId!),
+      db.select().from(pantryItems).where(eq(pantryItems.householdId, user.householdId!)),
     ]);
 
     const candidates = itemRows.map((i) => ({
@@ -875,7 +1110,7 @@ app.post('/api/recipes/ai-generate', requireAuth, async (req: AuthRequest, res) 
       return;
     }
 
-    const itemRows = await db.select().from(pantryItems).where(eq(pantryItems.userId, user.id));
+    const itemRows = await db.select().from(pantryItems).where(eq(pantryItems.householdId, user.householdId!));
     const candidates = itemRows.map((i) => ({
       id: i.id,
       name: i.name,
@@ -896,13 +1131,14 @@ app.post('/api/recipes/ai-generate', requireAuth, async (req: AuthRequest, res) 
       customPrompt: parsed.data.customPrompt,
     });
 
-    // Save generated recipes so user can revisit, confirm cooking, or add missing items
+    // Save generated recipes so all household members can revisit, confirm cooking, or add missing items
     const savedRecipes = [];
     for (const r of result.recipes) {
       const [inserted] = await db
         .insert(recipes)
         .values({
           userId: user.id,
+          householdId: user.householdId!,
           title: r.title,
           cuisine: r.cuisine,
           description: r.description,
@@ -941,6 +1177,7 @@ app.post('/api/recipes/ai-generate', requireAuth, async (req: AuthRequest, res) 
       });
     }
 
+    broadcastHouseholdSync(user.householdId, 'recipes');
     res.json({
       source: result.source,
       notice: result.notice,
@@ -965,7 +1202,7 @@ app.post('/api/recipes/:id/confirm-cooked', requireAuth, async (req: AuthRequest
     const [recipe] = await db
       .select()
       .from(recipes)
-      .where(and(eq(recipes.id, recipeId), eq(recipes.userId, user.id)))
+      .where(and(eq(recipes.id, recipeId), eq(recipes.householdId, user.householdId!)))
       .limit(1);
 
     if (!recipe) {
@@ -986,7 +1223,7 @@ app.post('/api/recipes/:id/confirm-cooked', requireAuth, async (req: AuthRequest
       const [item] = await db
         .select()
         .from(pantryItems)
-        .where(and(eq(pantryItems.id, ing.pantryItemId), eq(pantryItems.userId, user.id)))
+        .where(and(eq(pantryItems.id, ing.pantryItemId), eq(pantryItems.householdId, user.householdId!)))
         .limit(1);
       if (!item) continue;
 
@@ -994,9 +1231,26 @@ app.post('/api/recipes/:id/confirm-cooked', requireAuth, async (req: AuthRequest
       const deductQty = Math.min(availQty, Math.max(0.25, Number((availQty * 0.35).toFixed(2))));
       const valueUsed = availQty > 0 ? (safeNumber(item.purchasePriceInr) * deductQty) / availQty : 0;
 
+      const remaining = availQty - deductQty;
+      let linkedPantryItemId: number | null = item.id;
+      if (remaining <= 0.05) {
+        await db.delete(pantryItems).where(and(eq(pantryItems.id, item.id), eq(pantryItems.householdId, user.householdId!)));
+        linkedPantryItemId = null;
+      } else {
+        await db
+          .update(pantryItems)
+          .set({
+            quantity: remaining.toFixed(2),
+            purchasePriceInr: Math.max(0, safeNumber(item.purchasePriceInr) - valueUsed).toFixed(2),
+            updatedAt: new Date(),
+          })
+          .where(and(eq(pantryItems.id, item.id), eq(pantryItems.householdId, user.householdId!)));
+      }
+
       await db.insert(consumptionRecords).values({
         userId: user.id,
-        pantryItemId: item.id,
+        householdId: user.householdId!,
+        pantryItemId: linkedPantryItemId,
         itemName: item.name,
         category: item.category,
         recordType: 'consumed',
@@ -1008,23 +1262,11 @@ app.post('/api/recipes/:id/confirm-cooked', requireAuth, async (req: AuthRequest
         recordDate: today,
         notes: `Cooked: ${recipe.title}`,
       });
-
-      const remaining = availQty - deductQty;
-      if (remaining <= 0.05) {
-        await db.delete(pantryItems).where(and(eq(pantryItems.id, item.id), eq(pantryItems.userId, user.id)));
-      } else {
-        await db
-          .update(pantryItems)
-          .set({
-            quantity: remaining.toFixed(2),
-            purchasePriceInr: Math.max(0, safeNumber(item.purchasePriceInr) - valueUsed).toFixed(2),
-            updatedAt: new Date(),
-          })
-          .where(and(eq(pantryItems.id, item.id), eq(pantryItems.userId, user.id)));
-      }
       loggedCount += 1;
     }
 
+    broadcastHouseholdSync(user.householdId, 'pantry');
+    broadcastHouseholdSync(user.householdId, 'waste');
     res.json({ confirmed: true, loggedCount, title: recipe.title });
   } catch (error) {
     console.error('Error confirming cooked recipe:', error);
@@ -1041,7 +1283,7 @@ app.post('/api/ai/query', requireAuth, async (req: AuthRequest, res) => {
       sendError(res, 400, 'Please enter a kitchen question.');
       return;
     }
-    const items = await db.select().from(pantryItems).where(eq(pantryItems.userId, user.id));
+    const items = await db.select().from(pantryItems).where(eq(pantryItems.householdId, user.householdId!));
     const summary = items
       .map((i) => `- ${i.name}: ${i.quantity} ${i.unit}, expires ${i.expirationDate}`)
       .join('\n');
@@ -1055,16 +1297,16 @@ app.post('/api/ai/query', requireAuth, async (req: AuthRequest, res) => {
 });
 
 // --- Smart Shopping Lists ---
-async function ensureActiveShoppingList(userId: number) {
+async function ensureActiveShoppingList(userId: number, householdId: number) {
   const existing = await db
     .select()
     .from(shoppingLists)
-    .where(and(eq(shoppingLists.userId, userId), eq(shoppingLists.status, 'active')))
+    .where(and(eq(shoppingLists.householdId, householdId), eq(shoppingLists.status, 'active')))
     .limit(1);
   if (existing[0]) return existing[0];
   const [created] = await db
     .insert(shoppingLists)
-    .values({ userId, name: 'Weekly Household List', status: 'active' })
+    .values({ userId, householdId, name: 'Weekly Household List', status: 'active' })
     .returning();
   return created;
 }
@@ -1072,14 +1314,19 @@ async function ensureActiveShoppingList(userId: number) {
 app.get('/api/shopping-lists', requireAuth, async (req: AuthRequest, res) => {
   try {
     const user = await resolveDbUser(req);
-    const active = await ensureActiveShoppingList(user.id);
+    const active = await ensureActiveShoppingList(user.id, user.householdId!);
     const [items, pantry] = await Promise.all([
       db
         .select()
         .from(shoppingListItems)
-        .where(and(eq(shoppingListItems.shoppingListId, active.id), eq(shoppingListItems.userId, user.id)))
+        .where(
+          and(
+            eq(shoppingListItems.shoppingListId, active.id),
+            eq(shoppingListItems.householdId, user.householdId!),
+          ),
+        )
         .orderBy(shoppingListItems.isPurchased, desc(shoppingListItems.id)),
-      db.select().from(pantryItems).where(eq(pantryItems.userId, user.id)),
+      db.select().from(pantryItems).where(eq(pantryItems.householdId, user.householdId!)),
     ]);
 
     const pantryNames = pantry.map((p) => p.name.toLowerCase());
@@ -1145,12 +1392,12 @@ app.post('/api/shopping-lists/:id/items', requireAuth, async (req: AuthRequest, 
             await db
               .select()
               .from(shoppingLists)
-              .where(and(eq(shoppingLists.id, listId), eq(shoppingLists.userId, user.id)))
+              .where(and(eq(shoppingLists.id, listId), eq(shoppingLists.householdId, user.householdId!)))
               .limit(1)
-          )[0] ?? (await ensureActiveShoppingList(user.id))
-        : await ensureActiveShoppingList(user.id);
+          )[0] ?? (await ensureActiveShoppingList(user.id, user.householdId!))
+        : await ensureActiveShoppingList(user.id, user.householdId!);
 
-    const pantry = await db.select().from(pantryItems).where(eq(pantryItems.userId, user.id));
+    const pantry = await db.select().from(pantryItems).where(eq(pantryItems.householdId, user.householdId!));
     const alreadyInPantry = pantry.some((p) =>
       p.name.toLowerCase().includes(parsed.data.itemName.toLowerCase()),
     );
@@ -1160,6 +1407,7 @@ app.post('/api/shopping-lists/:id/items', requireAuth, async (req: AuthRequest, 
       .values({
         shoppingListId: active.id,
         userId: user.id,
+        householdId: user.householdId!,
         itemName: parsed.data.itemName,
         category: parsed.data.category,
         quantity: parsed.data.quantity.toFixed(2),
@@ -1172,6 +1420,7 @@ app.post('/api/shopping-lists/:id/items', requireAuth, async (req: AuthRequest, 
       })
       .returning();
 
+    broadcastHouseholdSync(user.householdId, 'shopping');
     res.status(201).json({
       item: {
         ...created,
@@ -1188,10 +1437,10 @@ app.post('/api/shopping-lists/:id/items', requireAuth, async (req: AuthRequest, 
 app.post('/api/shopping-lists/ai-suggest', requireAuth, async (req: AuthRequest, res) => {
   try {
     const user = await resolveDbUser(req);
-    const active = await ensureActiveShoppingList(user.id);
+    const active = await ensureActiveShoppingList(user.id, user.householdId!);
     const [pantry, consumed, existingItems] = await Promise.all([
-      db.select().from(pantryItems).where(eq(pantryItems.userId, user.id)),
-      db.select().from(consumptionRecords).where(eq(consumptionRecords.userId, user.id)),
+      db.select().from(pantryItems).where(eq(pantryItems.householdId, user.householdId!)),
+      db.select().from(consumptionRecords).where(eq(consumptionRecords.householdId, user.householdId!)),
       db.select().from(shoppingListItems).where(eq(shoppingListItems.shoppingListId, active.id)),
     ]);
 
@@ -1211,6 +1460,7 @@ app.post('/api/shopping-lists/ai-suggest', requireAuth, async (req: AuthRequest,
         .values({
           shoppingListId: active.id,
           userId: user.id,
+          householdId: user.householdId!,
           itemName: s.itemName,
           category: s.category,
           quantity: s.quantity.toFixed(2),
@@ -1225,6 +1475,9 @@ app.post('/api/shopping-lists/ai-suggest', requireAuth, async (req: AuthRequest,
       added.push(row);
     }
 
+    if (added.length > 0) {
+      broadcastHouseholdSync(user.householdId, 'shopping');
+    }
     res.json({ source: result.source, addedCount: added.length });
   } catch (error) {
     console.error('Error generating smart shopping list:', error);
@@ -1245,7 +1498,7 @@ app.put('/api/shopping-lists/items/:itemId', requireAuth, async (req: AuthReques
     const [updated] = await db
       .update(shoppingListItems)
       .set({ isPurchased })
-      .where(and(eq(shoppingListItems.id, itemId), eq(shoppingListItems.userId, user.id)))
+      .where(and(eq(shoppingListItems.id, itemId), eq(shoppingListItems.householdId, user.householdId!)))
       .returning();
 
     if (!updated) {
@@ -1253,6 +1506,7 @@ app.put('/api/shopping-lists/items/:itemId', requireAuth, async (req: AuthReques
       return;
     }
 
+    broadcastHouseholdSync(user.householdId, 'shopping');
     res.json({
       item: {
         ...updated,
@@ -1276,12 +1530,13 @@ app.delete('/api/shopping-lists/items/:itemId', requireAuth, async (req: AuthReq
     }
     const [deleted] = await db
       .delete(shoppingListItems)
-      .where(and(eq(shoppingListItems.id, itemId), eq(shoppingListItems.userId, user.id)))
+      .where(and(eq(shoppingListItems.id, itemId), eq(shoppingListItems.householdId, user.householdId!)))
       .returning();
     if (!deleted) {
       sendError(res, 404, 'Shopping item not found.');
       return;
     }
+    broadcastHouseholdSync(user.householdId, 'shopping');
     res.json({ deleted: true });
   } catch (error) {
     console.error('Error deleting shopping item:', error);
@@ -1293,7 +1548,7 @@ app.delete('/api/shopping-lists/items/:itemId', requireAuth, async (req: AuthReq
 app.get('/api/notifications', requireAuth, async (req: AuthRequest, res) => {
   try {
     const user = await resolveDbUser(req);
-    await syncExpirationNotifications(user.id, user.expiryAlertDays);
+    await syncExpirationNotifications(user.id, user.expiryAlertDays, user.householdId);
     const rows = await listUserNotifications(user.id);
     const unreadCount = rows.filter((n) => !n.isRead).length;
     res.json({ notifications: rows, unreadCount });
@@ -1305,6 +1560,83 @@ app.get('/api/notifications', requireAuth, async (req: AuthRequest, res) => {
 
 app.get('/api/notifications/email-status', requireAuth, async (_req: AuthRequest, res) => {
   res.json(getSchedulerStatus());
+});
+
+// --- Web Push Browser Notifications ---
+app.get('/api/push/status', requireAuth, async (req: AuthRequest, res) => {
+  try {
+    const user = await resolveDbUser(req);
+    const { publicKey, persistent } = getVapidPublicKey();
+    const deviceCount = await getUserPushSubscriptionCount(user.id);
+    res.json({
+      publicKey,
+      persistent,
+      subscribed: deviceCount > 0,
+      deviceCount,
+    });
+  } catch (error) {
+    console.error('Error loading push status:', error);
+    sendError(res, 500, 'Could not load push notification status.');
+  }
+});
+
+app.post('/api/push/subscribe', requireAuth, async (req: AuthRequest, res) => {
+  try {
+    const user = await resolveDbUser(req);
+    const schema = z.object({
+      endpoint: z.string().url().max(2048),
+      keys: z.object({
+        p256dh: z.string().min(10).max(512),
+        auth: z.string().min(6).max(256),
+      }),
+    });
+    const parsed = schema.safeParse(req.body);
+    if (!parsed.success) {
+      sendError(res, 400, 'Invalid push subscription payload.');
+      return;
+    }
+    const userAgent = typeof req.headers['user-agent'] === 'string' ? req.headers['user-agent'] : undefined;
+    await savePushSubscription(user.id, parsed.data, userAgent);
+    const deviceCount = await getUserPushSubscriptionCount(user.id);
+    res.status(201).json({ subscribed: true, deviceCount });
+  } catch (error) {
+    console.error('Error saving push subscription:', error);
+    const status = (error as { statusCode?: number } | null)?.statusCode === 400 ? 400 : 500;
+    sendError(res, status, status === 400 ? (error as Error).message : 'Could not enable push notifications.');
+  }
+});
+
+app.delete('/api/push/unsubscribe', requireAuth, async (req: AuthRequest, res) => {
+  try {
+    const user = await resolveDbUser(req);
+    const endpoint = typeof req.body?.endpoint === 'string' ? req.body.endpoint.trim() : '';
+    if (!endpoint) {
+      sendError(res, 400, 'Subscription endpoint is required.');
+      return;
+    }
+    await removePushSubscription(user.id, endpoint);
+    const deviceCount = await getUserPushSubscriptionCount(user.id);
+    res.json({ subscribed: deviceCount > 0, deviceCount });
+  } catch (error) {
+    console.error('Error removing push subscription:', error);
+    sendError(res, 500, 'Could not disable push notifications.');
+  }
+});
+
+app.post('/api/push/test', requireAuth, async (req: AuthRequest, res) => {
+  try {
+    const user = await resolveDbUser(req);
+    const result = await sendPushToUser(user.id, {
+      title: 'Smart Pantry AI',
+      body: 'Browser push alerts are active! You will be notified when items expire in 2 days or less.',
+      url: '/pantry',
+      tag: 'smart-pantry-test',
+    });
+    res.json(result);
+  } catch (error) {
+    console.error('Error sending test push:', error);
+    sendError(res, 500, 'Could not send test push notification.');
+  }
 });
 
 app.post('/api/notifications/run-check', requireAuth, async (req: AuthRequest, res) => {
@@ -1325,7 +1657,7 @@ app.post('/api/notifications/send-digest', requireAuth, async (req: AuthRequest,
       sendError(res, 400, 'No email address is attached to this account.');
       return;
     }
-    const items = await getUserExpiringDigestItems(user.id, EMAIL_URGENT_DAYS);
+    const items = await getUserExpiringDigestItems(user.id, EMAIL_URGENT_DAYS, user.householdId);
     const result = await sendExpirationDigestEmail(user.email, user.displayName, items);
     res.json(result);
   } catch (error) {
@@ -1370,16 +1702,17 @@ app.put('/api/notifications/:id/read', requireAuth, async (req: AuthRequest, res
 app.get('/api/analytics/dashboard', requireAuth, async (req: AuthRequest, res) => {
   try {
     const user = await resolveDbUser(req);
-    await syncExpirationNotifications(user.id, user.expiryAlertDays);
+    await syncExpirationNotifications(user.id, user.expiryAlertDays, user.householdId);
 
-    const [pantryRows, records, notifRows, gamification] = await Promise.all([
-      db.select().from(pantryItems).where(eq(pantryItems.userId, user.id)),
-      db.select().from(consumptionRecords).where(eq(consumptionRecords.userId, user.id)),
+    const [pantryRows, records, notifRows, gamification, memberNames] = await Promise.all([
+      db.select().from(pantryItems).where(eq(pantryItems.householdId, user.householdId!)),
+      db.select().from(consumptionRecords).where(eq(consumptionRecords.householdId, user.householdId!)),
       listUserNotifications(user.id),
       evaluateAndGetAchievements(user.id),
+      getMemberNameMap(user.householdId!),
     ]);
 
-    const items = pantryRows.map(serializePantryItem);
+    const items = pantryRows.map((r) => serializePantryItem(r, memberNames));
     const expiringItems = items
       .filter((i) => i.status === 'expiring_soon' || i.status === 'urgent')
       .sort((a, b) => a.daysRemaining - b.daysRemaining);
@@ -1498,7 +1831,7 @@ app.get('/api/analytics/waste-trends', requireAuth, async (req: AuthRequest, res
     const records = await db
       .select()
       .from(consumptionRecords)
-      .where(eq(consumptionRecords.userId, user.id));
+      .where(eq(consumptionRecords.householdId, user.householdId!));
 
     const monthNames = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
     const buckets: Array<{ key: string; month: string; consumedKg: number; wastedKg: number; spendInr: number; wastedInr: number }> = [];
@@ -1556,7 +1889,7 @@ app.get('/api/analytics/waste-trends', requireAuth, async (req: AuthRequest, res
 app.get('/api/analytics/category-distribution', requireAuth, async (req: AuthRequest, res) => {
   try {
     const user = await resolveDbUser(req);
-    const rows = await db.select().from(pantryItems).where(eq(pantryItems.userId, user.id));
+    const rows = await db.select().from(pantryItems).where(eq(pantryItems.householdId, user.householdId!));
     const map = new Map<string, { category: string; count: number; valueInr: number }>();
 
     for (const row of rows) {
@@ -1570,6 +1903,64 @@ app.get('/api/analytics/category-distribution', requireAuth, async (req: AuthReq
   } catch (error) {
     console.error('Error building category distribution:', error);
     sendError(res, 500, 'Could not load category distribution.');
+  }
+});
+
+app.get('/api/analytics/budget-insights', requireAuth, async (req: AuthRequest, res) => {
+  try {
+    const user = await resolveDbUser(req);
+    const rawMonth = typeof req.query['month'] === 'string' ? req.query['month'].trim() : undefined;
+    if (rawMonth && !isValidMonthKey(rawMonth)) {
+      sendError(res, 400, 'Invalid month format. Use YYYY-MM.');
+      return;
+    }
+    const insights = await getBudgetInsights(user.householdId!, safeNumber(user.monthlyBudgetInr), rawMonth);
+    res.json(insights);
+  } catch (error) {
+    console.error('Error building budget insights:', error);
+    sendError(res, 500, 'Could not load monthly budget insights.');
+  }
+});
+
+app.get('/api/analytics/budget-insights/export.csv', requireAuth, async (req: AuthRequest, res) => {
+  try {
+    const user = await resolveDbUser(req);
+    const rawMonth = typeof req.query['month'] === 'string' ? req.query['month'].trim() : undefined;
+    if (rawMonth && !isValidMonthKey(rawMonth)) {
+      sendError(res, 400, 'Invalid month format. Use YYYY-MM.');
+      return;
+    }
+    const insights = await getBudgetInsights(user.householdId!, safeNumber(user.monthlyBudgetInr), rawMonth);
+    const csv = formatBudgetCsv(insights);
+    res
+      .set('Content-Type', 'text/csv; charset=utf-8')
+      .set('Content-Disposition', `attachment; filename="smart-pantry-budget-${insights.monthKey}.csv"`)
+      .set('X-Content-Type-Options', 'nosniff')
+      .send(csv);
+  } catch (error) {
+    console.error('Error exporting budget CSV:', error);
+    sendError(res, 500, 'Could not export monthly budget CSV.');
+  }
+});
+
+app.get('/api/analytics/budget-insights/export.pdf', requireAuth, async (req: AuthRequest, res) => {
+  try {
+    const { user, household } = await resolveDbUserWithHousehold(req);
+    const rawMonth = typeof req.query['month'] === 'string' ? req.query['month'].trim() : undefined;
+    if (rawMonth && !isValidMonthKey(rawMonth)) {
+      sendError(res, 400, 'Invalid month format. Use YYYY-MM.');
+      return;
+    }
+    const insights = await getBudgetInsights(household.id, safeNumber(user.monthlyBudgetInr), rawMonth);
+    const pdfBuffer = await generateBudgetPdfBuffer(insights, household.name);
+    res
+      .set('Content-Type', 'application/pdf')
+      .set('Content-Disposition', `attachment; filename="smart-pantry-budget-${insights.monthKey}.pdf"`)
+      .set('X-Content-Type-Options', 'nosniff')
+      .send(pdfBuffer);
+  } catch (error) {
+    console.error('Error exporting budget PDF:', error);
+    sendError(res, 500, 'Could not export monthly budget PDF.');
   }
 });
 
@@ -1600,12 +1991,50 @@ void addDaysIso;
 
 // --- Vite Dev Middleware / Production Static Assets ---
 async function startServer() {
+  const httpServer = http.createServer(app);
+
   if (process.env['NODE_ENV'] !== 'production') {
+    const allowedHosts: string[] = [];
+    const rawAppUrl = process.env['APP_URL']?.trim();
+    if (rawAppUrl) {
+      try {
+        allowedHosts.push(new URL(rawAppUrl).hostname);
+      } catch {
+        // Ignore malformed APP_URL
+      }
+    }
+    const rawNgHosts = process.env['NG_ALLOWED_HOSTS']?.trim();
+    if (rawNgHosts) {
+      for (const h of rawNgHosts.split(',').map((s) => s.trim()).filter(Boolean)) {
+        if (!allowedHosts.includes(h)) {
+          allowedHosts.push(h);
+        }
+      }
+    }
+
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
-      server: { middlewareMode: true },
+      server: {
+        middlewareMode: true,
+        ws: { server: httpServer },
+        ...(allowedHosts.length > 0 ? { allowedHosts } : {}),
+      },
       appType: 'spa',
     });
+
+    // Prevent stale cached index.html / old dev service workers from invoking vite-plugin-pwa's HMR hook
+    app.get('/@vite-plugin-pwa/pwa-entry-point-loaded', (_req, res) => {
+      res.type('application/javascript').send('export default function registerDevSW() {}\n');
+    });
+    app.get('/dev-sw.js', (_req, res) => {
+      res
+        .set('Cache-Control', 'no-store')
+        .type('application/javascript')
+        .send(
+          "self.addEventListener('install',()=>self.skipWaiting());self.addEventListener('activate',(e)=>{e.waitUntil((async()=>{const keys=await caches.keys();await Promise.all(keys.map((k)=>caches.delete(k)));await self.registration.unregister();})());});\n",
+        );
+    });
+
     app.use(vite.middlewares);
   } else {
     const distPath = path.resolve(__dirname, 'dist');
@@ -1615,7 +2044,18 @@ async function startServer() {
     });
   }
 
-  app.listen(PORT, '0.0.0.0', () => {
+  initHouseholdWebSocket(httpServer, async (token) => {
+    try {
+      const decoded = await adminAuth.verifyIdToken(token);
+      const rawUser = await getOrCreateUser(decoded.uid, decoded.email ?? '', decoded.name ?? undefined);
+      const { user, household } = await ensureUserHousehold(rawUser);
+      return { id: user.id, householdId: household.id };
+    } catch {
+      return null;
+    }
+  });
+
+  httpServer.listen(PORT, '0.0.0.0', () => {
     console.log(`Smart Pantry AI server listening on http://0.0.0.0:${PORT}`);
     startExpirationScheduler();
   });

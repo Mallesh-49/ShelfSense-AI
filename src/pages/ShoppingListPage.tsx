@@ -1,6 +1,7 @@
 import { useEffect, useState, type FormEvent } from 'react';
 import { Check, Plus, Sparkles, Trash2 } from 'lucide-react';
 import { authFetch } from '../lib/firebase.ts';
+import { useHouseholdSync } from '../hooks/useHouseholdSync.ts';
 import { formatInr } from '../lib/formatters.ts';
 import { PANTRY_CATEGORIES, PANTRY_UNITS } from '../shared/constants.ts';
 
@@ -55,6 +56,10 @@ export function ShoppingListPage() {
   useEffect(() => {
     loadList();
   }, []);
+
+  useHouseholdSync(['shopping', 'pantry', 'household'], () => {
+    void loadList();
+  });
 
   const handleAdd = async (e: FormEvent) => {
     e.preventDefault();

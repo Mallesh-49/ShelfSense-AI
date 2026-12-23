@@ -34,19 +34,44 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const signInInFlightRef = useRef(false);
 
   const loadProfile = useCallback(async () => {
-    try {
-      const res = await authFetch('/api/auth/me');
-      if (!res.ok) {
-        const body = await res.json().catch(() => ({}));
-        throw new Error(body.error || 'Could not load household profile.');
+    const delays = [600, 1400];
+    let lastError: unknown = null;
+
+    for (let attempt = 0; attempt <= delays.length; attempt += 1) {
+      try {
+        const res = await authFetch('/api/auth/me');
+        if (!res.ok) {
+          const body = await res.json().catch(() => ({}));
+          throw new Error(body.error || 'Could not load household profile.');
+        }
+        const data = await res.json();
+        setProfile(data.profile);
+        setAuthError(null);
+        return;
+      } catch (err) {
+        lastError = err;
+        const isTransientNetwork =
+          err instanceof TypeError && /failed to fetch|network/i.test(err.message);
+        if (isTransientNetwork && attempt < delays.length) {
+          await new Promise((resolve) => setTimeout(resolve, delays[attempt]));
+          continue;
+        }
+        break;
       }
-      const data = await res.json();
-      setProfile(data.profile);
-      setAuthError(null);
-    } catch (err) {
-      console.error('Failed to load profile:', err);
-      setAuthError(err instanceof Error ? err.message : 'Unable to sync account.');
     }
+
+    const isNetworkErr =
+      lastError instanceof TypeError && /failed to fetch|network/i.test(lastError.message);
+    if (!isNetworkErr) {
+      console.error('Failed to load profile:', lastError);
+    }
+    setAuthError(
+      isNetworkErr
+        ? 'Could not reach the server. Please check your connection and try refreshing.'
+        : lastError instanceof Error
+          ? lastError.message
+          : 'Unable to sync account.',
+    );
   }, []);
 
   useEffect(() => {

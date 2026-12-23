@@ -247,3 +247,71 @@ export async function sendExpirationDigestEmail(
     preview,
   };
 }
+
+export async function sendHouseholdInviteEmail(
+  to: string,
+  inviterName: string,
+  householdName: string,
+  inviteCode: string,
+): Promise<{ sent: boolean; configured: boolean; reason?: string }> {
+  const cfg = getEmailConfigStatus();
+  if (!cfg.configured) {
+    return {
+      sent: false,
+      configured: false,
+      reason: 'Invite saved — share the join code directly (SMTP is not configured for live emails).',
+    };
+  }
+
+  const subject = `${inviterName} invited you to join ${householdName} on Smart Pantry AI`;
+  const text = [
+    `Hi,`,
+    '',
+    `${inviterName} invited you to share the pantry, shopping list, and expiration alerts for "${householdName}" on Smart Pantry AI.`,
+    '',
+    `Sign in with this email address (${to}) and accept the invite inside Household settings, or enter the join code:`,
+    inviteCode,
+  ].join('\n');
+
+  const html = `
+    <div style="font-family:Inter,system-ui,-apple-system,sans-serif;max-width:560px;margin:0 auto;padding:24px;background:#f8faf9;color:#0f172a;">
+      <div style="background:#ffffff;border:1px solid #e2e8e5;border-radius:12px;padding:24px;">
+        <h2 style="margin:0 0 8px;font-size:20px;color:#065f46;">Smart Pantry AI</h2>
+        <p style="margin:0 0 14px;font-size:14px;color:#334155;">
+          <strong>${escapeHtml(inviterName)}</strong> invited you to share the pantry, shopping list, and expiration alerts for <strong>${escapeHtml(householdName)}</strong>.
+        </p>
+        <div style="margin:18px 0;padding:14px 16px;border-radius:10px;background:#f8faf9;border:1px solid #e2e8e5;text-align:center;">
+          <div style="font-size:11px;font-weight:600;color:#64748b;letter-spacing:0.06em;text-transform:uppercase;">Join Code</div>
+          <div style="margin-top:6px;font-size:24px;font-weight:700;font-family:monospace;letter-spacing:0.18em;color:#065f46;">${escapeHtml(inviteCode)}</div>
+        </div>
+        <p style="margin:0;font-size:12px;color:#64748b;">
+          Sign in with <strong>${escapeHtml(to)}</strong> and open <strong>Household</strong> in Smart Pantry AI to accept the invite or enter this code.
+        </p>
+      </div>
+    </div>
+  `;
+
+  const transporter = nodemailer.createTransport({
+    host: cfg.host,
+    port: cfg.port,
+    secure: cfg.secure,
+    connectionTimeout: 10000,
+    greetingTimeout: 10000,
+    socketTimeout: 15000,
+    auth: {
+      user: cfg.user,
+      pass: cfg.pass,
+    },
+  });
+
+  await transporter.sendMail({
+    from: cfg.from || cfg.user,
+    to,
+    subject,
+    text,
+    html,
+  });
+
+  return { sent: true, configured: true };
+}
+

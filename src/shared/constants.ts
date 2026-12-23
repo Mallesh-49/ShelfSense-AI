@@ -70,6 +70,7 @@ export interface PantryItemDTO {
   status: ExpirationStatus;
   createdAt: string;
   updatedAt: string;
+  addedByName?: string | null;
 }
 
 export interface RecipeIngredientDTO {
@@ -114,4 +115,34 @@ export interface UserProfileDTO {
   monthlyWasteGoalKg: number;
   emailNotifications: boolean;
   expiryAlertDays: number;
+  householdId?: number | null;
+  householdRole?: 'OWNER' | 'MEMBER';
+  householdName?: string;
+}
+
+export interface HouseholdMemberDTO {
+  id: number;
+  displayName: string;
+  email: string;
+  role: 'OWNER' | 'MEMBER';
+  joinedAt: string;
+}
+
+export interface HouseholdInviteDTO {
+  id: number;
+  email: string;
+  status: 'pending' | 'accepted' | 'revoked';
+  createdAt: string;
+  householdId?: number;
+  householdName?: string;
+  invitedByName?: string;
+}
+
+export interface HouseholdDTO {
+  id: number;
+  name: string;
+  inviteCode: string | null;
+  isOwner: boolean;
+  members: HouseholdMemberDTO[];
+  pendingInvites: HouseholdInviteDTO[];
 }

@@ -63,9 +63,13 @@ export async function syncExpirationNotificationForItem(
 export async function syncExpirationNotifications(
   userId: number,
   alertDays = 7,
+  householdId?: number | null,
 ): Promise<Array<typeof notifications.$inferSelect>> {
   try {
-    const items = await db.select().from(pantryItems).where(eq(pantryItems.userId, userId));
+    const scopeFilter = householdId
+      ? eq(pantryItems.householdId, householdId)
+      : eq(pantryItems.userId, userId);
+    const items = await db.select().from(pantryItems).where(scopeFilter);
     const newlyCreated: Array<typeof notifications.$inferSelect> = [];
 
     for (const item of items) {

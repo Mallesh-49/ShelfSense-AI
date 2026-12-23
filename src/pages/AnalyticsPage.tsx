@@ -16,7 +16,8 @@ import {
   XAxis,
   YAxis,
 } from 'recharts';
-import { Award, ChefHat, Leaf, Package, ShieldCheck, ShoppingBag, Sparkles } from 'lucide-react';
+import { Link } from 'react-router-dom';
+import { Award, ChefHat, Leaf, Package, ShieldCheck, ShoppingBag, Sparkles, Wallet } from 'lucide-react';
 import { authFetch } from '../lib/firebase.ts';
 import { formatInr } from '../lib/formatters.ts';
 
@@ -128,14 +129,23 @@ export function AnalyticsPage() {
             Visual trends and real achievement badges computed strictly from your PostgreSQL records.
           </p>
         </div>
-        {achievements && (
-          <div className="rounded-xl border border-[#E2E8E5] bg-white px-5 py-3">
-            <p className="text-xs text-slate-500">Sustainability score</p>
-            <p className="font-mono text-2xl font-semibold text-emerald-700 tabular-nums">
-              {achievements.sustainabilityScore}/100
-            </p>
-          </div>
-        )}
+        <div className="flex flex-wrap items-center gap-3">
+          <Link
+            to="/budget"
+            className="inline-flex items-center gap-2 rounded-lg border border-[#E2E8E5] bg-white px-4 py-2.5 text-xs font-semibold text-slate-800 hover:bg-slate-50"
+          >
+            <Wallet className="h-4 w-4 text-emerald-700" aria-hidden="true" />
+            <span>Monthly budget &amp; exports</span>
+          </Link>
+          {achievements && (
+            <div className="rounded-xl border border-[#E2E8E5] bg-white px-5 py-3">
+              <p className="text-xs text-slate-500">Sustainability score</p>
+              <p className="font-mono text-2xl font-semibold text-emerald-700 tabular-nums">
+                {achievements.sustainabilityScore}/100
+              </p>
+            </div>
+          )}
+        </div>
       </div>
 
       {/* Charts Grid */}

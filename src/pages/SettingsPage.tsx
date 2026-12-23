@@ -2,6 +2,7 @@ import { useEffect, useState, type FormEvent } from 'react';
 import { BellRing, Loader2, Mail } from 'lucide-react';
 import { useAuth } from '../context/AuthContext.tsx';
 import { authFetch } from '../lib/firebase.ts';
+import { PushNotificationsCard } from '../components/PushNotificationsCard.tsx';
 import { DIETARY_PREFERENCES, INDIAN_CUISINES } from '../shared/constants.ts';
 
 interface EmailSchedulerStatus {
@@ -381,6 +382,8 @@ export function SettingsPage() {
           </div>
         )}
       </section>
+
+      <PushNotificationsCard />
     </div>
   );
 }
