@@ -115,9 +115,15 @@ export function SettingsPage() {
       if (!res.ok) {
         throw new Error(body.error || 'Could not run expiration check.');
       }
+      const emailSuffix = body.emailSent
+        ? ` Email alert sent for ${body.emailItemCount} item${body.emailItemCount === 1 ? '' : 's'} (≤ 2 days).`
+        : '';
       setAlertMessage(
-        `Check complete: ${body.createdAlerts} new alert${body.createdAlerts === 1 ? '' : 's'} created, ${body.expiredCount} expired, ${body.expiringCount} expiring soon.${body.emailSent ? ' Email digest sent.' : ''}`,
+        `Check complete: ${body.createdAlerts} new alert${body.createdAlerts === 1 ? '' : 's'} created, ${body.expiredCount} expired, ${body.expiringCount} expiring soon.${emailSuffix}`,
       );
+      if (!body.emailSent && body.emailReason && body.emailItemCount > 0) {
+        setAlertError(`Found ${body.emailItemCount} item${body.emailItemCount === 1 ? '' : 's'} due within 2 days, but email was not sent: ${body.emailReason}`);
+      }
     } catch (err) {
       setAlertError(err instanceof Error ? err.message : 'Expiry check failed.');
     } finally {
@@ -284,7 +290,7 @@ export function SettingsPage() {
             onChange={(e) => setEmailNotifications(e.target.checked)}
             className="rounded border-slate-300 text-emerald-600 focus:ring-emerald-500"
           />
-          <span>Send automated email digests when new items approach expiration</span>
+          <span>Automatically email me when any item expires in 2 days or less (or is expired)</span>
         </label>
 
         <div className="flex justify-end border-t border-[#E2E8E5] pt-4">
@@ -303,13 +309,15 @@ export function SettingsPage() {
         <div>
           <h2 className="text-base font-semibold text-slate-900">Automated &amp; email alerts</h2>
           <p className="mt-1 text-xs leading-relaxed text-slate-600">
-            The server checks all tracked pantry items every{' '}
+            Whenever a pantry item has <span className="font-semibold">2 days or less</span> until
+            expiry (or is already expired), an email showing its name, quantity, location, expiry
+            date, and status is sent immediately on add/edit and checked again every{' '}
             <span className="font-mono font-semibold tabular-nums">
               {alertStatus?.intervalHours ?? 6}
             </span>{' '}
-            hours without creating duplicate alerts.
+            hours without duplicates.
             {alertStatus?.emailConfigured
-              ? ` Live SMTP digests send from ${alertStatus.senderAddress || 'configured sender'}.`
+              ? ` Live SMTP alerts send from ${alertStatus.senderAddress || 'configured sender'}.`
               : ' To deliver live emails, add SMTP_HOST, SMTP_USER, SMTP_PASS, and optional SMTP_FROM in Settings > Secrets.'}
           </p>
         </div>

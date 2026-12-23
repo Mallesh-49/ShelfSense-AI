@@ -2,9 +2,21 @@ import { eq } from 'drizzle-orm';
 import { db } from '../../db/index.ts';
 import { pantryItems, users } from '../../db/schema.ts';
 import { getDaysRemaining, getExpirationStatus } from './pantryHelpers.ts';
-import { listUserNotifications, syncExpirationNotifications } from './notificationService.ts';
-import { getEmailConfigStatus, sendExpirationDigestEmail, type DigestAlertItem } from './emailService.ts';
+import {
+  EMAIL_ALERT_PREFIX,
+  hasUrgentEmailBeenSent,
+  listUserNotifications,
+  recordUrgentEmailSent,
+  syncExpirationNotifications,
+} from './notificationService.ts';
+import {
+  getEmailConfigStatus,
+  sendExpirationDigestEmail,
+  statusBadgeLabel,
+  type DigestAlertItem,
+} from './emailService.ts';
 
+export const EMAIL_URGENT_DAYS = 2;
 export const SCHEDULER_INTERVAL_HOURS = 6;
 const SCHEDULER_INTERVAL_MS = SCHEDULER_INTERVAL_HOURS * 60 * 60 * 1000;
 const INITIAL_DELAY_MS = 30 * 1000;
@@ -14,18 +26,59 @@ let initialTimer: ReturnType<typeof setTimeout> | null = null;
 let isRunning = false;
 let lastRunAt: string | null = null;
 
+export interface UrgentItemEmailResult {
+  triggered: boolean;
+  sent: boolean;
+  reason?: string;
+  statusLabel?: string;
+}
+
+function urgentEmailEventKey(
+  itemId: number,
+  expirationDate: string,
+  status: 'expired' | 'urgent',
+): string {
+  return `${EMAIL_ALERT_PREFIX}${itemId}:${expirationDate}:${status}`;
+}
+
+function toUrgentDigestItem(
+  item: typeof pantryItems.$inferSelect,
+): { itemId: number; digestItem: DigestAlertItem; eventKey: string; severity: 'expired' | 'urgent' } | null {
+  const daysRemaining = getDaysRemaining(item.expirationDate);
+  if (daysRemaining > EMAIL_URGENT_DAYS) return null;
+  const severity: 'expired' | 'urgent' = daysRemaining < 0 ? 'expired' : 'urgent';
+  return {
+    itemId: item.id,
+    severity,
+    eventKey: urgentEmailEventKey(item.id, item.expirationDate, severity),
+    digestItem: {
+      name: item.name,
+      quantity: item.quantity,
+      unit: item.unit,
+      storageLocation: item.storageLocation,
+      expirationDate: item.expirationDate,
+      daysRemaining,
+      status: severity,
+    },
+  };
+}
+
 export function getSchedulerStatus() {
   const emailCfg = getEmailConfigStatus();
   return {
     active: schedulerTimer !== null || initialTimer !== null,
     intervalHours: SCHEDULER_INTERVAL_HOURS,
+    urgentDaysThreshold: EMAIL_URGENT_DAYS,
     lastRunAt,
     emailConfigured: emailCfg.configured,
     senderAddress: emailCfg.configured ? emailCfg.from : null,
   };
 }
 
-export async function getUserExpiringDigestItems(userId: number, alertDays: number): Promise<DigestAlertItem[]> {
+export async function getUserExpiringDigestItems(
+  userId: number,
+  alertDays: number = EMAIL_URGENT_DAYS,
+): Promise<DigestAlertItem[]> {
   const rows = await db.select().from(pantryItems).where(eq(pantryItems.userId, userId));
   const result: DigestAlertItem[] = [];
 
@@ -49,6 +102,62 @@ export async function getUserExpiringDigestItems(userId: number, alertDays: numb
   return result.sort((a, b) => a.daysRemaining - b.daysRemaining);
 }
 
+export async function checkAndSendUrgentEmailForItem(
+  userId: number,
+  item: typeof pantryItems.$inferSelect,
+): Promise<UrgentItemEmailResult> {
+  const candidate = toUrgentDigestItem(item);
+  if (!candidate) {
+    return { triggered: false, sent: false };
+  }
+
+  const statusLabel = statusBadgeLabel(candidate.digestItem);
+
+  try {
+    const [user] = await db.select().from(users).where(eq(users.id, userId)).limit(1);
+    if (!user || !user.emailNotifications || !user.email) {
+      return { triggered: false, sent: false, statusLabel };
+    }
+
+    const alreadySent = await hasUrgentEmailBeenSent(user.id, candidate.eventKey);
+    if (alreadySent) {
+      return { triggered: false, sent: false, statusLabel };
+    }
+
+    if (!getEmailConfigStatus().configured) {
+      return {
+        triggered: true,
+        sent: false,
+        statusLabel,
+        reason: 'Email alerts are not configured in Settings > Secrets yet.',
+      };
+    }
+
+    const sendRes = await sendExpirationDigestEmail(user.email, user.displayName, [candidate.digestItem]);
+    if (sendRes.sent) {
+      await recordUrgentEmailSent(
+        user.id,
+        candidate.itemId,
+        candidate.eventKey,
+        `Emailed alert: ${item.name} — ${statusLabel}`,
+        `${item.quantity} ${item.unit} (${item.expirationDate})`,
+        candidate.severity,
+      );
+      return { triggered: true, sent: true, statusLabel };
+    }
+
+    return { triggered: true, sent: false, statusLabel, reason: sendRes.reason };
+  } catch (error) {
+    console.warn(`Urgent item email alert failed for item ${item.id}:`, error);
+    return {
+      triggered: true,
+      sent: false,
+      statusLabel,
+      reason: error instanceof Error ? error.message : 'Could not send urgent expiry email.',
+    };
+  }
+}
+
 export async function runExpirationCheckForUser(
   userId: number,
   options: { sendEmailIfNew?: boolean } = {},
@@ -59,24 +168,61 @@ export async function runExpirationCheckForUser(
   }
 
   const newlyCreated = await syncExpirationNotifications(user.id, user.expiryAlertDays);
-  const digestItems = await getUserExpiringDigestItems(user.id, user.expiryAlertDays);
+  const digestItems = await getUserExpiringDigestItems(user.id, Math.max(user.expiryAlertDays, EMAIL_URGENT_DAYS));
   const allNotifs = await listUserNotifications(user.id);
   const unreadCount = allNotifs.filter((n) => !n.isRead).length;
 
   let emailSent = false;
-  if (
-    options.sendEmailIfNew &&
-    user.emailNotifications &&
-    user.email &&
-    newlyCreated.length > 0 &&
-    digestItems.length > 0 &&
-    getEmailConfigStatus().configured
-  ) {
-    try {
-      const sendRes = await sendExpirationDigestEmail(user.email, user.displayName, digestItems);
-      emailSent = sendRes.sent;
-    } catch (emailErr) {
-      console.warn(`Scheduled email digest failed for user ${user.id}:`, emailErr);
+  let emailItemCount = 0;
+  let emailReason: string | undefined;
+
+  if (options.sendEmailIfNew && user.emailNotifications && user.email) {
+    const items = await db.select().from(pantryItems).where(eq(pantryItems.userId, user.id));
+    const unsentUrgent: Array<NonNullable<ReturnType<typeof toUrgentDigestItem>>> = [];
+
+    for (const item of items) {
+      const candidate = toUrgentDigestItem(item);
+      if (!candidate) continue;
+      const alreadySent = await hasUrgentEmailBeenSent(user.id, candidate.eventKey);
+      if (!alreadySent) {
+        unsentUrgent.push(candidate);
+      }
+    }
+
+    unsentUrgent.sort((a, b) => a.digestItem.daysRemaining - b.digestItem.daysRemaining);
+    emailItemCount = unsentUrgent.length;
+
+    if (unsentUrgent.length > 0) {
+      if (!getEmailConfigStatus().configured) {
+        emailReason = 'SMTP settings (SMTP_HOST, SMTP_USER, SMTP_PASS) are not configured in Settings > Secrets yet.';
+      } else {
+        try {
+          const sendRes = await sendExpirationDigestEmail(
+            user.email,
+            user.displayName,
+            unsentUrgent.map((u) => u.digestItem),
+          );
+          if (sendRes.sent) {
+            emailSent = true;
+            for (const entry of unsentUrgent) {
+              const label = statusBadgeLabel(entry.digestItem);
+              await recordUrgentEmailSent(
+                user.id,
+                entry.itemId,
+                entry.eventKey,
+                `Emailed alert: ${entry.digestItem.name} — ${label}`,
+                `${entry.digestItem.quantity} ${entry.digestItem.unit} (${entry.digestItem.expirationDate})`,
+                entry.severity,
+              );
+            }
+          } else {
+            emailReason = sendRes.reason;
+          }
+        } catch (emailErr) {
+          console.warn(`Scheduled email digest failed for user ${user.id}:`, emailErr);
+          emailReason = emailErr instanceof Error ? emailErr.message : 'Could not send urgent expiry email.';
+        }
+      }
     }
   }
 
@@ -85,7 +231,10 @@ export async function runExpirationCheckForUser(
     totalUnread: unreadCount,
     expiredCount: digestItems.filter((i) => i.status === 'expired').length,
     expiringCount: digestItems.filter((i) => i.status !== 'expired').length,
+    urgentDueCount: digestItems.filter((i) => i.daysRemaining <= EMAIL_URGENT_DAYS).length,
     emailSent,
+    emailItemCount,
+    emailReason,
   };
 }
 

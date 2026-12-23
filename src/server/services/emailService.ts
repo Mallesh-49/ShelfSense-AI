@@ -69,10 +69,10 @@ export function getEmailConfigStatus() {
   };
 }
 
-function statusBadgeLabel(item: DigestAlertItem): string {
+export function statusBadgeLabel(item: DigestAlertItem): string {
   if (item.status === 'expired') {
     const ago = Math.abs(item.daysRemaining);
-    return `Expired ${ago}d ago`;
+    return `Expired ${ago} day${ago === 1 ? '' : 's'} ago`;
   }
   if (item.daysRemaining === 0) return 'Expires today';
   if (item.daysRemaining === 1) return 'Expires tomorrow';
@@ -83,28 +83,34 @@ export function buildExpirationDigest(displayName: string, items: DigestAlertIte
   const expiredCount = items.filter((i) => i.status === 'expired').length;
   const urgentCount = items.filter((i) => i.status === 'urgent').length;
 
-  const subjectParts: string[] = [];
-  if (expiredCount > 0) subjectParts.push(`${expiredCount} expired`);
-  if (urgentCount > 0) subjectParts.push(`${urgentCount} urgent`);
-  const summaryTag = subjectParts.length > 0 ? subjectParts.join(', ') : `${items.length} expiring soon`;
-  const subject = `Smart Pantry AI Alert: ${summaryTag}`;
+  let subject: string;
+  if (items.length === 1) {
+    const only = items[0];
+    subject = `Smart Pantry AI Alert: ${only.name} — ${statusBadgeLabel(only)} (${only.expirationDate})`;
+  } else {
+    const subjectParts: string[] = [];
+    if (expiredCount > 0) subjectParts.push(`${expiredCount} expired`);
+    if (urgentCount > 0) subjectParts.push(`${urgentCount} urgent (≤ 2 days)`);
+    const summaryTag = subjectParts.length > 0 ? subjectParts.join(', ') : `${items.length} expiring soon`;
+    subject = `Smart Pantry AI Alert: ${summaryTag}`;
+  }
 
   const lines = [
     `Hi ${displayName},`,
     '',
     items.length > 0
-      ? `Here are the ${items.length} item${items.length === 1 ? '' : 's'} in your pantry that need attention:`
+      ? `Here ${items.length === 1 ? 'is the item' : `are the ${items.length} items`} in your pantry expiring in 2 days or less (or already expired):`
       : 'Good news — none of your tracked pantry items are expiring within your alert window.',
     '',
   ];
 
   for (const item of items) {
     lines.push(
-      `- ${item.name} (${item.quantity} ${item.unit}, ${item.storageLocation}) — ${statusBadgeLabel(item)} (${item.expirationDate})`,
+      `- ${item.name} (${item.quantity} ${item.unit}, ${item.storageLocation}) — Status: ${statusBadgeLabel(item)} | Expiry date: ${item.expirationDate}`,
     );
   }
 
-  lines.push('', 'Open Smart Pantry AI to generate a quick recipe with ingredients due first.');
+  lines.push('', 'Open Smart Pantry AI to use items due first or update their status.');
   const text = lines.join('\n');
 
   const rowsHtml = items
@@ -115,6 +121,7 @@ export function buildExpirationDigest(displayName: string, items: DigestAlertIte
           <td style="padding:10px 12px;border-bottom:1px solid #e2e8e5;font-weight:600;color:#0f172a;">${escapeHtml(item.name)}</td>
           <td style="padding:10px 12px;border-bottom:1px solid #e2e8e5;color:#475569;">${escapeHtml(String(item.quantity))} ${escapeHtml(item.unit)}</td>
           <td style="padding:10px 12px;border-bottom:1px solid #e2e8e5;color:#475569;">${escapeHtml(item.storageLocation)}</td>
+          <td style="padding:10px 12px;border-bottom:1px solid #e2e8e5;color:#475569;font-family:monospace;">${escapeHtml(item.expirationDate)}</td>
           <td style="padding:10px 12px;border-bottom:1px solid #e2e8e5;font-weight:600;color:${color};">${escapeHtml(statusBadgeLabel(item))}</td>
         </tr>
       `;
@@ -122,11 +129,15 @@ export function buildExpirationDigest(displayName: string, items: DigestAlertIte
     .join('');
 
   const html = `
-    <div style="font-family:Inter,system-ui,-apple-system,sans-serif;max-width:600px;margin:0 auto;padding:24px;color:#0f172a;background:#f8faf9;">
+    <div style="font-family:Inter,system-ui,-apple-system,sans-serif;max-width:640px;margin:0 auto;padding:24px;color:#0f172a;background:#f8faf9;">
       <div style="background:#ffffff;border:1px solid #e2e8e5;border-radius:12px;padding:24px;">
         <h2 style="margin:0 0 6px;font-size:20px;color:#065f46;">Smart Pantry AI</h2>
         <p style="margin:0 0 18px;font-size:14px;color:#475569;">
-          Hi ${escapeHtml(displayName)}, here is your automated pantry expiration digest.
+          Hi ${escapeHtml(displayName)}, ${
+            items.length === 1
+              ? 'an item in your pantry needs attention soon (2 days or less until expiry).'
+              : 'here is the status of pantry items expiring in 2 days or less (or already expired).'
+          }
         </p>
         ${
           items.length > 0
@@ -136,6 +147,7 @@ export function buildExpirationDigest(displayName: string, items: DigestAlertIte
                     <th style="padding:8px 12px;border-bottom:1px solid #e2e8e5;">Item</th>
                     <th style="padding:8px 12px;border-bottom:1px solid #e2e8e5;">Qty</th>
                     <th style="padding:8px 12px;border-bottom:1px solid #e2e8e5;">Location</th>
+                    <th style="padding:8px 12px;border-bottom:1px solid #e2e8e5;">Expiry Date</th>
                     <th style="padding:8px 12px;border-bottom:1px solid #e2e8e5;">Status</th>
                   </tr>
                 </thead>
@@ -144,7 +156,7 @@ export function buildExpirationDigest(displayName: string, items: DigestAlertIte
             : `<p style="font-size:14px;color:#047857;font-weight:500;">Everything in your pantry is currently fresh.</p>`
         }
         <p style="margin:20px 0 0;font-size:12px;color:#64748b;">
-          You can adjust your alert window or turn off email digests anytime in Settings.
+          You can adjust your alert preferences or turn off automated email alerts anytime in Settings.
         </p>
       </div>
     </div>
@@ -180,6 +192,9 @@ export async function sendExpirationDigestEmail(
     host: cfg.host,
     port: cfg.port,
     secure: cfg.secure,
+    connectionTimeout: 10000,
+    greetingTimeout: 10000,
+    socketTimeout: 15000,
     auth: {
       user: cfg.user,
       pass: cfg.pass,

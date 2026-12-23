@@ -32,6 +32,8 @@ import {
   syncExpirationNotifications,
 } from './src/server/services/notificationService.ts';
 import {
+  EMAIL_URGENT_DAYS,
+  checkAndSendUrgentEmailForItem,
   getSchedulerStatus,
   getUserExpiringDigestItems,
   runExpirationCheckForUser,
@@ -381,14 +383,16 @@ app.post('/api/items', requireAuth, async (req: AuthRequest, res) => {
       })
       .returning();
 
-    // Non-fatal single-item alert check so notification errors never fail item creation
+    // Non-fatal single-item alert check & <= 2-day email trigger
+    let emailAlert: Awaited<ReturnType<typeof checkAndSendUrgentEmailForItem>> | undefined;
     try {
       await syncExpirationNotificationForItem(user.id, created, user.expiryAlertDays);
+      emailAlert = await checkAndSendUrgentEmailForItem(user.id, created);
     } catch (notifError) {
       console.warn('Non-fatal notification sync failed after adding item:', notifError);
     }
 
-    res.status(201).json({ item: serializePantryItem(created) });
+    res.status(201).json({ item: serializePantryItem(created), emailAlert });
   } catch (error) {
     console.error('Error creating pantry item:', error);
     const mapped = mapDbWriteError(error, 'Could not add pantry item.');
@@ -433,13 +437,15 @@ app.put('/api/items/:id', requireAuth, async (req: AuthRequest, res) => {
       return;
     }
 
+    let emailAlert: Awaited<ReturnType<typeof checkAndSendUrgentEmailForItem>> | undefined;
     try {
       await syncExpirationNotificationForItem(user.id, updated, user.expiryAlertDays);
+      emailAlert = await checkAndSendUrgentEmailForItem(user.id, updated);
     } catch (notifError) {
       console.warn('Non-fatal notification sync failed after updating item:', notifError);
     }
 
-    res.json({ item: serializePantryItem(updated) });
+    res.json({ item: serializePantryItem(updated), emailAlert });
   } catch (error) {
     console.error('Error updating pantry item:', error);
     const mapped = mapDbWriteError(error, 'Could not update pantry item.');
@@ -1319,7 +1325,7 @@ app.post('/api/notifications/send-digest', requireAuth, async (req: AuthRequest,
       sendError(res, 400, 'No email address is attached to this account.');
       return;
     }
-    const items = await getUserExpiringDigestItems(user.id, user.expiryAlertDays);
+    const items = await getUserExpiringDigestItems(user.id, EMAIL_URGENT_DAYS);
     const result = await sendExpirationDigestEmail(user.email, user.displayName, items);
     res.json(result);
   } catch (error) {

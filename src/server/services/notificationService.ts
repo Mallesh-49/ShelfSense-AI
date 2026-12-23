@@ -1,7 +1,9 @@
-import { and, desc, eq } from 'drizzle-orm';
+import { and, desc, eq, notLike } from 'drizzle-orm';
 import { db } from '../../db/index.ts';
 import { notifications, pantryItems } from '../../db/schema.ts';
 import { getDaysRemaining, getExpirationStatus } from './pantryHelpers.ts';
+
+export const EMAIL_ALERT_PREFIX = 'email_alert:';
 
 export async function syncExpirationNotificationForItem(
   userId: number,
@@ -79,12 +81,45 @@ export async function syncExpirationNotifications(
   }
 }
 
+export async function hasUrgentEmailBeenSent(userId: number, eventKey: string): Promise<boolean> {
+  const rows = await db
+    .select({ id: notifications.id })
+    .from(notifications)
+    .where(and(eq(notifications.userId, userId), eq(notifications.eventKey, eventKey)))
+    .limit(1);
+  return rows.length > 0;
+}
+
+export async function recordUrgentEmailSent(
+  userId: number,
+  pantryItemId: number,
+  eventKey: string,
+  title: string,
+  message: string,
+  severity: 'urgent' | 'expired',
+): Promise<void> {
+  await db
+    .insert(notifications)
+    .values({
+      userId,
+      pantryItemId,
+      eventKey,
+      title,
+      message,
+      severity,
+      isRead: true,
+    })
+    .onConflictDoNothing({
+      target: [notifications.userId, notifications.eventKey],
+    });
+}
+
 export async function listUserNotifications(userId: number) {
   try {
     return await db
       .select()
       .from(notifications)
-      .where(eq(notifications.userId, userId))
+      .where(and(eq(notifications.userId, userId), notLike(notifications.eventKey, `${EMAIL_ALERT_PREFIX}%`)))
       .orderBy(desc(notifications.createdAt))
       .limit(40);
   } catch (error) {
@@ -112,7 +147,7 @@ export async function markAllNotificationsRead(userId: number) {
     await db
       .update(notifications)
       .set({ isRead: true })
-      .where(eq(notifications.userId, userId));
+      .where(and(eq(notifications.userId, userId), notLike(notifications.eventKey, `${EMAIL_ALERT_PREFIX}%`)));
   } catch (error) {
     console.error('Failed to mark all notifications read:', error);
     throw new Error('Database query failed. Please try again later.', { cause: error });

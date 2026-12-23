@@ -141,8 +141,17 @@ export function PantryPage() {
         const body = await res.json().catch(() => ({}));
         throw new Error(body.error || 'Could not save grocery item.');
       }
+      const body = await res.json().catch(() => ({}));
       setModalOpen(false);
-      setFeedback(editingItem ? `Updated ${payload.name}.` : `Added ${payload.name} to your pantry.`);
+      const baseMsg = editingItem ? `Updated ${payload.name}.` : `Added ${payload.name} to your pantry.`;
+      if (body.emailAlert?.sent) {
+        setFeedback(`${baseMsg} Expiry alert email sent (${body.emailAlert.statusLabel || '≤ 2 days left'}).`);
+      } else if (body.emailAlert?.triggered && body.emailAlert?.reason) {
+        setFeedback(baseMsg);
+        setError(`Saved item, but expiry alert email was not sent: ${body.emailAlert.reason}`);
+      } else {
+        setFeedback(baseMsg);
+      }
       await loadItems();
     } catch (err) {
       setFormError(err instanceof Error ? err.message : 'Save failed.');
