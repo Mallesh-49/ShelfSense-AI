@@ -408,6 +408,8 @@ export function generateBudgetPdfBuffer(
     const range = doc.bufferedPageRange();
     for (let i = range.start; i < range.start + range.count; i += 1) {
       doc.switchToPage(i);
+      const savedBottom = doc.page.margins.bottom;
+      doc.page.margins.bottom = 0;
       doc
         .fillColor(COLORS.subtle)
         .font('Helvetica')
@@ -416,8 +418,9 @@ export function generateBudgetPdfBuffer(
           `Smart Pantry AI  |  ${insights.monthLabel}  |  Page ${i + 1} of ${range.count}`,
           margin,
           pageHeight - 30,
-          { width: contentWidth, align: 'center' },
+          { width: contentWidth, align: 'center', lineBreak: false },
         );
+      doc.page.margins.bottom = savedBottom;
     }
 
     doc.end();
